@@ -2,6 +2,10 @@
 
 Each test names the deployment decision it pins, so a change that weakens a rule
 shows up as a failing behaviour rather than a moved constant.
+
+The two host predicates are plain functions here: what counts as a human turn and
+as a summary row is the host's vocabulary, and the package takes them as
+arguments rather than guessing.
 """
 
 from __future__ import annotations
@@ -14,21 +18,29 @@ from replay_budget import (
     after_compaction,
     align_past_tool_results,
     ground_summary,
-    guard_decision,
     has_human_turn,
     is_over_budget,
     last_assistant_index,
     reply_count,
-    route_allowed,
 )
 
-CAP = Policy(trigger=95, protected_routes=("relay:example",))
+CAP = Policy(trigger=95)
+
+
+def is_human(row) -> bool:
+    return row.get("role") == "user" and row.get("display_kind") not in {"notice", "steer"}
+
+
+def is_summary(row) -> bool:
+    return row.get("display_kind") == "context_summary"
 
 
 def assistant(text: str = "ok", calls: int | None = None) -> dict:
     row: dict = {"role": "assistant", "content": text}
     if calls is not None:
-        row["tool_calls"] = [{"id": f"c{i}", "type": "function", "function": {"name": "t"}} for i in range(calls)]
+        row["tool_calls"] = [
+            {"id": f"c{i}", "type": "function", "function": {"name": "t"}} for i in range(calls)
+        ]
     return row
 
 
@@ -50,6 +62,17 @@ def filler(replies: int, *, calls_per_row: int = 1) -> list[dict]:
         for _ in range(per_row if per_row > 1 else 0):
             rows.append(tool_result())
     return rows
+
+
+def cut(rows, index, *, head_end=0, policy=CAP):
+    return advance_cut(
+        rows,
+        index,
+        policy=policy,
+        head_end=head_end,
+        is_human=is_human,
+        is_summary=is_summary,
+    )
 
 
 # --- 1. counting -----------------------------------------------------------
@@ -84,10 +107,10 @@ def test_tool_results_and_user_rows_are_free():
 
 
 def test_stray_non_mapping_rows_are_ignored():
-    assert reply_count([assistant(), None, "junk", 7]) == 1  # type: ignore[list-item]
+    assert reply_count([assistant(), None, "junk", 7]) == 1
 
 
-# --- 2. budget and guard ---------------------------------------------------
+# --- 2. budget -------------------------------------------------------------
 
 
 def test_below_trigger_is_under_budget():
@@ -100,26 +123,17 @@ def test_trigger_boundary_counts_as_over():
     assert is_over_budget(CAP.trigger, CAP)
 
 
-def test_guard_stops_a_policed_route_at_the_trigger():
-    assert guard_decision(95, "relay:example", CAP) == "stop"
+def test_policy_rejects_a_nonpositive_trigger():
+    with pytest.raises(ValueError):
+        Policy(trigger=0)
 
 
-def test_guard_allows_an_unpoliced_route():
-    assert guard_decision(500, "relay:other", CAP) == "allow"
+def test_policy_keeps_the_host_strings_it_is_given():
+    """Heading and sentinel are host text; the policy must not invent its own."""
 
-
-def test_guard_allows_a_delegated_child():
-    """Children have their own history; the cap is main-session policy."""
-
-    assert guard_decision(500, "relay:example", CAP, in_delegated_child=True) == "allow"
-
-
-def test_empty_protected_routes_policies_every_route():
-    assert route_allowed("anything", Policy(trigger=10)) is True
-
-
-def test_unknown_route_is_not_policed():
-    assert route_allowed(None, CAP) is False
+    policy = Policy(trigger=10, headings=("## Task",), no_user_task_sentinel="none")
+    assert policy.headings == ("## Task",)
+    assert policy.no_user_task_sentinel == "none"
 
 
 # --- 3. cut advancement ----------------------------------------------------
@@ -127,7 +141,7 @@ def test_unknown_route_is_not_policed():
 
 def test_cut_is_untouched_when_the_tail_already_fits():
     rows = filler(10)
-    result = advance_cut(rows, 0, policy=CAP)
+    result = cut(rows, 0)
     assert result.moved is False
     assert result.index == 0
     assert result.replies_after == 10
@@ -135,7 +149,7 @@ def test_cut_is_untouched_when_the_tail_already_fits():
 
 def test_cut_moves_forward_while_the_tail_overflows():
     rows = filler(120)
-    result = advance_cut(rows, 0, policy=CAP)
+    result = cut(rows, 0)
     assert result.moved is True
     assert result.replies_after < CAP.trigger
     assert result.blocked is False
@@ -143,16 +157,17 @@ def test_cut_moves_forward_while_the_tail_overflows():
 
 def test_cut_never_removes_the_newest_assistant_reply():
     rows = filler(120)
-    anchor = last_assistant_index(rows)
-    result = advance_cut(rows, 0, policy=CAP)
+    anchor = last_assistant_index(rows, 0, is_summary=is_summary)
+    result = cut(rows, 0)
     assert result.index <= anchor
+    assert any(row is rows[anchor] for row in rows[result.index:])
 
 
 def test_cut_reports_blocked_when_the_tail_cannot_fit():
     """One fan-out reply alone can exceed the cap; the caller must refuse."""
 
-    rows = filler(200, calls_per_row=1) + [assistant(calls=200)]
-    result = advance_cut(rows, len(rows) - 1, policy=CAP)
+    rows = filler(200) + [assistant(calls=200)]
+    result = cut(rows, len(rows) - 1)
     assert result.blocked is True
 
 
@@ -160,9 +175,17 @@ def test_cut_preserves_a_surviving_human_instruction():
     """A live ask in the tail is never compacted away to satisfy the count."""
 
     rows = filler(100) + [user("keep this ask")]
-    result = advance_cut(rows, 0, policy=CAP)
+    result = cut(rows, 0)
     assert result.moved is False
     assert result.index == 0
+
+
+def test_cut_ignores_notice_rows_when_looking_for_a_human():
+    """The host predicate decides; a completion notice is not an instruction."""
+
+    rows = filler(100) + [{"role": "user", "content": "task finished", "display_kind": "notice"}]
+    result = cut(rows, 0)
+    assert result.moved is True
 
 
 def test_cut_aligns_past_tool_results():
@@ -172,14 +195,21 @@ def test_cut_aligns_past_tool_results():
 
 def test_cut_respects_head_end():
     rows = [user("old ask"), assistant()] + filler(100)
-    result = advance_cut(rows, 2, policy=CAP, head_end=2)
+    result = cut(rows, 2, head_end=2)
     assert result.replies_after < CAP.trigger
+
+
+def test_cut_without_head_end_would_see_the_old_ask():
+    """Wiring proof: the same rows behave differently when head_end is dropped."""
+
+    rows = [user("old ask"), assistant()] + filler(100)
+    assert cut(rows, 2, head_end=0).moved is False
+    assert cut(rows, 2, head_end=2).moved is True
 
 
 def test_cut_ignores_summary_rows_when_anchoring():
     rows = filler(100) + [{"role": "assistant", "content": "", "display_kind": "context_summary"}]
-    anchor = last_assistant_index(rows)
-    assert anchor == len(rows) - 2
+    assert last_assistant_index(rows, 0, is_summary=is_summary) == len(rows) - 2
 
 
 # --- 4. summariser grounding ----------------------------------------------
@@ -228,18 +258,16 @@ def test_agent_framing_is_not_reported_as_a_user_request():
 
 
 def test_caller_can_strip_its_own_prefix():
-    out = ground_summary("PREFIX body", has_human=False, policy=CAP, strip_prefix=lambda s: s.replace("PREFIX ", ""))
+    out = ground_summary(
+        "PREFIX body", has_human=False, policy=CAP, strip_prefix=lambda s: s.replace("PREFIX ", "")
+    )
     assert "PREFIX" not in out
 
 
-def test_has_human_turn_ignores_notices_and_steering():
-    rows = [{"role": "user", "content": "x", "display_kind": "process_complete"}, user()]
-
-    def is_human(row):
-        return row.get("role") == "user" and row.get("display_kind") is None
-
-    assert has_human_turn(rows, is_human=is_human) is True
-    assert has_human_turn(rows[:1], is_human=is_human) is False
+def test_has_human_turn_uses_the_supplied_predicate():
+    rows = [{"role": "user", "content": "x", "display_kind": "notice"}, user()]
+    assert has_human_turn(rows, 0, is_human=is_human) is True
+    assert has_human_turn(rows[:1], 0, is_human=is_human) is False
 
 
 # --- 5. compaction outcome -------------------------------------------------
@@ -258,8 +286,3 @@ def test_compaction_at_the_trigger_is_rolled_back():
 def test_rollback_reports_the_underlying_summary_error():
     verdict, reason = after_compaction(filler(95), CAP, summary_error="model timed out")
     assert (verdict, reason) == ("rollback", "model timed out")
-
-
-def test_policy_rejects_a_nonpositive_trigger():
-    with pytest.raises(ValueError):
-        Policy(trigger=0)

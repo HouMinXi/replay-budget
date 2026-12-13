@@ -24,7 +24,6 @@ from .rows import (
     Row,
     SummaryPredicate,
     align_past_tool_results,
-    default_is_human_turn,
     is_summary_row,
     row_has_text,
     tool_call_count,
@@ -44,7 +43,6 @@ class Policy:
     """
 
     trigger: int = 95
-    protected_routes: tuple[str, ...] = ()
     headings: tuple[str, ...] = ("## Historical Task Snapshot", "## Active Task")
     no_user_task_sentinel: str = "None. This session contains no user-authored turns."
     provenance_rewrites: tuple[tuple[str, str], ...] = (
@@ -106,9 +104,9 @@ def is_over_budget(replies: int, policy: Policy) -> bool:
 
 def last_assistant_index(
     rows: Sequence[Row],
-    head_end: int = 0,
+    head_end: int,
     *,
-    is_summary: SummaryPredicate | None = None,
+    is_summary: SummaryPredicate,
 ) -> int:
     """Index of the newest reply that must never be cut away, or -1.
 
@@ -133,14 +131,17 @@ def last_assistant_index(
 
 def has_human_turn(
     rows: Sequence[Row],
-    head_end: int = 0,
+    head_end: int,
     *,
-    is_human: HumanPredicate | None = None,
+    is_human: HumanPredicate,
 ) -> bool:
-    """True when a real human instruction survives at or after ``head_end``."""
+    """True when a real human instruction survives at or after ``head_end``.
 
-    predicate = is_human or default_is_human_turn
-    return any(predicate(row) for row in rows[head_end:] if isinstance(row, Mapping))
+    What counts as human is host vocabulary (steering notes and completion
+    notices also arrive as user rows), so the caller supplies the predicate.
+    """
+
+    return any(is_human(row) for row in rows[head_end:] if isinstance(row, Mapping))
 
 
 def advance_cut(
@@ -148,9 +149,9 @@ def advance_cut(
     cut_index: int,
     *,
     policy: Policy,
-    head_end: int = 0,
-    is_human: HumanPredicate | None = None,
-    is_summary: SummaryPredicate | None = None,
+    head_end: int,
+    is_human: HumanPredicate,
+    is_summary: SummaryPredicate,
 ) -> CutResult:
     """Move ``cut_index`` forward until the retained tail fits the trigger.
 
@@ -242,37 +243,3 @@ def after_compaction(
         )
         return "rollback", reason
     return "keep", ""
-
-
-def route_allowed(route: str | None, policy: Policy) -> bool:
-    """True when this endpoint imposes the replayed-history cap.
-
-    An empty ``protected_routes`` means every route is policed, which suits a
-    deployment whose only provider has the cap. Otherwise the route must match one
-    of the configured identities exactly.
-    """
-
-    if not policy.protected_routes:
-        return True
-    return bool(route) and route in policy.protected_routes
-
-
-def guard_decision(
-    replies: int,
-    route: str | None,
-    policy: Policy,
-    *,
-    in_delegated_child: bool = False,
-) -> str:
-    """``"allow"`` or ``"stop"`` for one outgoing request.
-
-    The cap is main-session policy. A delegated child inherits neither the budget
-    nor the stop: it has its own session and its own history, and stopping it would
-    silently truncate work the parent is waiting on.
-    """
-
-    if in_delegated_child:
-        return "allow"
-    if not route_allowed(route, policy):
-        return "allow"
-    return "stop" if is_over_budget(replies, policy) else "allow"

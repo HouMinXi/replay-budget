@@ -63,35 +63,11 @@ def row_has_text(row: Row) -> bool:
     return _content_has_text(row.get("content"))
 
 
-def default_is_human_turn(row: Row) -> bool:
-    """A user row that is a real instruction rather than replay scaffolding.
+def is_summary_row(row: Row, predicate: SummaryPredicate) -> bool:
+    """True when the row is a compaction summary rather than a live reply.
 
-    Hosts that mark synthetic rows (steering notes, completion notices, injected
-    handoffs) should pass their own predicate; this default keeps the common case
-    honest: a user role with visible text and no scaffolding marker.
+    The marker is host vocabulary (a display kind, a flag, a role twist), so the
+    caller supplies it; this package deliberately does not guess.
     """
 
-    if row.get("role") != "user":
-        return False
-    if row.get("display_kind") in {"async_delegation_complete", "process_complete", "steer"}:
-        return False
-    return row_has_text(row)
-
-
-def iter_rows(rows: Iterable[Any]) -> Iterable[Row]:
-    """Yield only dict-like rows; tolerate stray values in a history list."""
-
-    for row in rows:
-        if isinstance(row, Mapping):
-            yield row
-
-
-default_is_summary_row: SummaryPredicate = lambda row: bool(  # noqa: E731 - tiny predicate
-    row.get("display_kind") == "context_summary" or row.get("is_context_summary") is True
-)
-
-
-def is_summary_row(row: Row, predicate: SummaryPredicate | None = None) -> bool:
-    """True when the row is a compaction summary rather than a live reply."""
-
-    return (predicate or default_is_summary_row)(row)
+    return bool(predicate(row))

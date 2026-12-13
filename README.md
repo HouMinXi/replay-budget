@@ -15,7 +15,18 @@ fits, keeping the human's task across the summary, and refusing a compaction
 result that did not actually fit.
 
 It does not call models, open sessions, or import a harness. Every function is
-pure over a list of message dicts.
+pure over a list of message dicts. What counts as a human instruction, what marks
+a summary row, and the heading text that carries the task are all supplied by the
+caller: those are host vocabulary, and a library that guesses them is wrong on the
+next host.
+
+Route policing stays host-side. A host usually needs three answers (police this
+route, leave it alone, identity unresolved) and the safe default differs per host,
+so the decision belongs where that default is known.
+
+Callers should keep a fallback for the counting rule. This package is the source
+of truth for the policy, but a host whose only protection is the stop must not
+lose that stop because an optional dependency is missing.
 
 ## Install
 
@@ -29,16 +40,21 @@ Python 3.10+.
 ## Use
 
 ```python
-from replay_budget import Policy, advance_cut, after_compaction, guard_decision, reply_count
+from replay_budget import Policy, advance_cut, after_compaction, is_over_budget, reply_count
 
-policy = Policy(trigger=95, protected_routes=("custom:my-omni",))
+policy = Policy(trigger=95, headings=("## Task",), no_user_task_sentinel="(none)")
 
 replies = reply_count(messages)
-if guard_decision(replies, route_id, policy) == "stop":
+if is_over_budget(replies, policy):
     ...  # refuse locally instead of sending a request the relay will reject
 
 # Hosts compute a token-based cut; this walks it forward until the tail fits.
-cut = advance_cut(messages, host_token_cut, policy=policy)
+# The host supplies what counts as a human turn and as a summary row: both are
+# host vocabulary, and guessing them would misprice steering notes and notices.
+cut = advance_cut(
+    messages, host_token_cut, policy=policy, head_end=head_end,
+    is_human=host_is_human, is_summary=host_is_summary,
+)
 if cut.blocked:
     ...  # even the newest reply cannot fit; do not send
 
@@ -57,7 +73,9 @@ if verdict == "rollback":
 3. **Move the cut until the tail fits.** A token cut can leave the tail over the
    reply budget; walk it forward a tool group at a time, never past the newest
    assistant reply, and report `blocked` when even that is not enough.
-4. **Keep the human's task.** When no human turn survives the summarised range,
+4. **Keep the human's task.** Heading and sentinel come from the host because the
+   host parses its own heading back out of the summary; the package never keeps a
+   second copy of that text.  When no human turn survives the summarised range,
    say so explicitly rather than letting the summariser invent a request, and
    rewrite "User asked:" framing produced for agent-initiated work.
 5. **Refuse a compaction that did not fit.** If the result still meets the

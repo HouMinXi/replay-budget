@@ -90,11 +90,13 @@ So the caller checks the result and rolls back to the original rows, keeping the
 underlying error for the operator instead of overwriting it with a generic one.
 Rollback is cheap; a half-written summary replacing real history is not.
 
-### 6. Police only the routes that impose the cap
+### 6. Route policing stays in the host
 
-The budget belongs to an endpoint, not to the session. A relay with the cap is
-policed; a direct provider without it is not. Delegated children are exempt: each
-has its own history, and stopping a child truncates work the parent is waiting on.
+The budget belongs to an endpoint, not to the session, but "should this request be
+policed" has three answers, not two: police it, leave it alone, or the identity is
+not resolved yet. The safe answer for the third case differs per host, so the
+decision stays where that default is known. This package takes a route decision
+already made.
 
 ## Integration contract
 
@@ -105,7 +107,9 @@ A host adapter supplies:
 | Token-based cut index | Only the host knows its context window and message shapes |
 | Summary call | Only the host can reach its model and its compression route |
 | `is_human` predicate | Only the host can identify its own synthetic rows |
-| Route identity | Only the host knows which provider a request will use |
+| `is_summary` predicate | Only the host can identify its own summary rows |
+| Heading and sentinel text | The host parses its own heading back out of a summary |
+| Route decision | Only the host knows which provider a request will use |
 
 The adapter keeps: the middleware or hook that can short-circuit a request, the
 session binding, and the status surface. None of that belongs here.

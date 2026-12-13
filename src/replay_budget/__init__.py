@@ -18,13 +18,11 @@ from .policy import (
     Policy,
     advance_cut,
     after_compaction,
-    guard_decision,
     ground_summary,
     has_human_turn,
     is_over_budget,
     last_assistant_index,
     reply_count,
-    route_allowed,
 )
 from .rows import align_past_tool_results, is_summary_row, is_tool_row
 
@@ -34,7 +32,6 @@ __all__ = [
     "advance_cut",
     "after_compaction",
     "align_past_tool_results",
-    "guard_decision",
     "ground_summary",
     "has_human_turn",
     "is_over_budget",
@@ -42,7 +39,6 @@ __all__ = [
     "is_tool_row",
     "last_assistant_index",
     "reply_count",
-    "route_allowed",
 ]
 
 __version__ = "0.1.0"
