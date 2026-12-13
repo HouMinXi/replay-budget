@@ -7,7 +7,7 @@ caller passes as summary markers. Nothing here imports a host.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Mapping
 
 Row = Mapping[str, Any]
 SummaryPredicate = Callable[[Row], bool]
