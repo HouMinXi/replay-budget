@@ -24,11 +24,12 @@ def tool_call_count(row: Row) -> int:
 
     A row with a well-formed ``tool_calls`` list is priced at that length, so a
     single turn that fans out to eight tools is eight replayed replies, which is
-    how relay-side counters see it. A malformed value falls back to one.
+    how relay-side counters see it. An empty list and a malformed value both
+    price at one: the turn still happened and the relay still replays it.
     """
 
     calls = row.get("tool_calls")
-    return len(calls) if isinstance(calls, list) else 1
+    return max(1, len(calls)) if isinstance(calls, list) else 1
 
 
 def align_past_tool_results(rows: list[Row], index: int) -> int:

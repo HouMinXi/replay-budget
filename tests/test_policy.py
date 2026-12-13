@@ -65,6 +65,12 @@ def test_parallel_tool_calls_are_priced_per_call():
     assert reply_count([assistant(calls=3)]) == 3
 
 
+def test_empty_tool_call_list_still_costs_one_reply():
+    """A turn with no recorded calls was still a turn the relay replays."""
+
+    assert reply_count([{"role": "assistant", "content": "x", "tool_calls": []}]) == 1
+
+
 def test_malformed_tool_calls_fall_back_to_one_reply():
     assert reply_count([{"role": "assistant", "content": "x", "tool_calls": "nope"}]) == 1
 

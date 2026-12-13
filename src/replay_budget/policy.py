@@ -197,10 +197,11 @@ def ground_summary(
     provenance phrases that claim a user ask.
     """
 
+    if has_human:
+        return summary
+
     body = strip_prefix(summary) if strip_prefix else (summary or "")
     body = body.strip()
-    if has_human:
-        return body
 
     heading = policy.headings[0]
     replacement = f"{heading}\n{policy.no_user_task_sentinel}\n\n"
@@ -237,7 +238,7 @@ def after_compaction(
     replies = reply_count(rows)
     if is_over_budget(replies, policy):
         reason = summary_error or (
-            f"compaction retained at least {policy.trigger} replies; history preserved"
+            f"Compaction retained at least {policy.trigger} replies; history preserved."
         )
         return "rollback", reason
     return "keep", ""
