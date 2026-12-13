@@ -24,7 +24,10 @@ from replay_budget import (
     reply_count,
 )
 
-CAP = Policy(trigger=95)
+HEADINGS = ("## Historical Task Snapshot", "## Active Task")
+SENTINEL = "None. This session contains no user-authored turns."
+
+CAP = Policy(trigger=95, headings=HEADINGS, no_user_task_sentinel=SENTINEL)
 
 
 def is_human(row) -> bool:
@@ -125,7 +128,14 @@ def test_trigger_boundary_counts_as_over():
 
 def test_policy_rejects_a_nonpositive_trigger():
     with pytest.raises(ValueError):
-        Policy(trigger=0)
+        Policy(trigger=0, headings=HEADINGS, no_user_task_sentinel=SENTINEL)
+
+
+def test_policy_has_no_default_heading_text():
+    """A host-neutral package must not ship one host's section text."""
+
+    with pytest.raises(TypeError):
+        Policy(trigger=95)  # type: ignore[call-arg]
 
 
 def test_policy_keeps_the_host_strings_it_is_given():

@@ -3,12 +3,13 @@
 Six decisions, in the order a host needs them:
 
 1. ``reply_count`` — price the history the way the relay does.
-2. ``is_over_budget`` / ``guard_decision`` — decide whether a request may go out.
+2. ``is_over_budget`` — decide whether a request may go out.
 3. ``advance_cut`` — move a compaction cut until the retained history fits.
 4. ``has_human_turn`` / ``ground_summary`` — keep the human's task through the
    summary, and stop the agent's own words from reading as a user instruction.
 5. ``after_compaction`` — refuse a compaction result that did not actually fit.
-6. ``route_allowed`` — only police the endpoints that impose the cap.
+6. Where to police is the host's decision; a route with an unresolved
+   identity needs a different answer per host, so this package takes the answer.
 
 Every function takes rows and returns values; nothing here calls a model, opens a
 session, or imports a host.
@@ -40,11 +41,15 @@ class Policy:
     acts while a request can still be salvaged: compaction needs a turn of
     headroom, and a request that has already crossed the cap cannot be sent at
     all.
+
+    Heading and sentinel have no defaults on purpose: the host parses its own
+    heading back out of a summary, so a second copy here would silently write a
+    section the host cannot recognise.
     """
 
-    trigger: int = 95
-    headings: tuple[str, ...] = ("## Historical Task Snapshot", "## Active Task")
-    no_user_task_sentinel: str = "None. This session contains no user-authored turns."
+    trigger: int
+    headings: tuple[str, ...]
+    no_user_task_sentinel: str
     provenance_rewrites: tuple[tuple[str, str], ...] = (
         (r"\bUser\s+asked\s*:", "Agent recorded:"),
     )
