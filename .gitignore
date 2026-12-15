@@ -8,3 +8,13 @@ dist/
 .mypy_cache/
 .idea/
 .vscode/
+
+# M1 adapter run artifacts (hermes_cli writes these into HERMES_HOME)
+SOUL.md
+adapters/**/SOUL.md
+adapters/**/backups/
+adapters/**/cache/
+adapters/**/logs/
+auth.lock
+__pycache__/
+.pytest_cache/

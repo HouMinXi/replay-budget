@@ -1,0 +1,4 @@
+plugins:
+  disabled: []
+  enabled:
+    - xingchi-turn-cap

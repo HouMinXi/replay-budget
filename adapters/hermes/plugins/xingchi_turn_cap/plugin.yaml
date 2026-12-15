@@ -1,0 +1,22 @@
+name: xingchi-turn-cap
+label: Xingchi Turn Cap
+kind: standalone
+version: 0.1.0
+requires_hermes: ">=0.23.5"
+description: >
+  Uses Hermes native context compaction before the configured Xingchi replayed-history
+  limit, uses the host's configured auxiliary compression route for summaries, and
+  exposes a session-scoped history counter. The guard stops over-limit requests when
+  compaction cannot reduce the outgoing history or route identity is unresolved.
+provides_hooks: []
+provides_tools: []
+notes: >
+  Status `available` reports an engine-bound, compatibility-healthy session,
+  `session_bound` reports engine binding, and `compactor_available` reports compactor
+  registration. `status_rpc_error` reports RPC registration failure. Compatibility errors
+  retain the legacy `dispatch_guard_available` field. Local stops intentionally share
+  `local-history-limit` for consumer compatibility; message text carries the cause.
+  The reply cap is main-session policy; delegated children retain native compaction and dispatch.
+  Counting and budget rules come from the replay-budget package. If it is missing the stop keeps
+  working on a built-in counter and compaction stays disabled, so an incomplete install degrades
+  instead of disappearing.
