@@ -220,9 +220,9 @@ def convert_session(session: dict, project_id: str, db: sqlite3.Connection, sche
     if not dry_run and schema == "v2":
         # A tool call with no captured result is still running, not completed.
         # Do NOT fabricate a result: OpenCode's decoder only accepts non-empty content for completed.
-        # Also clear time.completed: the status says running, so the completion timestamp must not.
+        # Also REMOVE time.completed: JSON null still fails OpenCode's decoder; the key must be absent.
         db.execute(
-            "UPDATE session_part SET data=json_set(data, '$.state.status', 'running', '$.time.completed', null)"
+            "UPDATE session_part SET data=json_remove(json_set(data, '$.state.status', 'running'), '$.time.completed')"
             " WHERE session_id=? AND type='tool' AND json_extract(data, '$.state.status')='completed'"
             " AND json_array_length(json_extract(data, '$.state.content'))=0", (sid,))
     if not dry_run:
