@@ -3,7 +3,8 @@ import { registerTurnCap, type TurnCapContext } from "./plugin.ts"
 
 export default Plugin.define({
   id: "turn-cap",
-  setup(ctx) {
-    return registerTurnCap(ctx as unknown as TurnCapContext, ctx.options)
+  async setup(ctx) {
+    const registration = await registerTurnCap(ctx as unknown as TurnCapContext, ctx.options)
+    return () => registration.dispose()
   },
 })

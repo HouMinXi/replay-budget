@@ -1,9 +1,15 @@
 /**
  * Pure replay-budget policy for OpenCode's message shape.
  *
- * Mirrors `replay_budget.reply_count` / `is_over_budget` for the rows OpenCode
- * sends to a model: assistant messages carry their parallel tool calls as
- * `{ type: "tool-call" }` content parts, and tool results are `role: "tool"`.
+ * `replyCount` / `isOverBudget` mirror `replay_budget.reply_count` /
+ * `is_over_budget` for the rows OpenCode sends to a model: assistant messages
+ * carry their parallel tool calls as `{ type: "tool-call" }` content parts, and
+ * tool results are `role: "tool"`.
+ *
+ * `trimToBudget` is an independent, simpler outbound trim for OpenCode's
+ * context hook, not a port of `replay_budget.advance_cut`: it drops a prefix of
+ * the outgoing array, has no summary-row concept, and anchors on the newest
+ * human user row rather than on host-supplied summary markers.
  */
 
 export const DEFAULT_TRIGGER = 95
@@ -36,6 +42,13 @@ function toolCallCount(row: MessageLike): number {
   return Math.max(1, calls)
 }
 
+function rowReplyCount(row: unknown): number {
+  if (!isObject(row)) return 0
+  if (row.role === "assistant") return toolCallCount(row)
+  if (row.type === "function_call") return 1
+  return 0
+}
+
 /**
  * Count replayed replies the way the relay counts them.
  *
@@ -45,11 +58,7 @@ function toolCallCount(row: MessageLike): number {
  */
 export function replyCount(messages: readonly unknown[]): number {
   let total = 0
-  for (const row of messages) {
-    if (!isObject(row)) continue
-    if (row.role === "assistant") total += toolCallCount(row)
-    else if (row.type === "function_call") total += 1
-  }
+  for (const row of messages) total += rowReplyCount(row)
   return total
 }
 
@@ -66,25 +75,67 @@ function lastIndexWhere(messages: readonly unknown[], predicate: (row: MessageLi
 }
 
 /**
+ * OpenCode projects synthetic, skill, shell, location-switched and compaction
+ * rows as `role: "user"`. Recognise the projections whose text has a stable
+ * prefix so the trim anchor does not land on one of them; arbitrary synthetic
+ * text is indistinguishable from a human message here.
+ */
+const SYNTHETIC_USER_PREFIXES = [
+  "<conversation-checkpoint>",
+  "<background-result ",
+  "<skill_content ",
+  "The following shell command was executed by the user:",
+  "The working directory has been changed to ",
+  "User shell command failed to start:",
+  "The available skills have changed",
+  "The available project references have changed",
+  "The following skills have changed",
+  "The following project references have changed",
+]
+
+function textOf(row: MessageLike): string {
+  const content = row.content
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  const parts: string[] = []
+  for (const part of content) {
+    if (isObject(part) && typeof part.text === "string") parts.push(part.text)
+  }
+  return parts.join("\n")
+}
+
+export function isHumanUserRow(row: MessageLike): boolean {
+  if (row.role !== "user") return false
+  const text = textOf(row).trimStart()
+  // An attachment-only human message has no text; keep it as an anchor.
+  if (text.length === 0) return true
+  return !SYNTHETIC_USER_PREFIXES.some((prefix) => text.startsWith(prefix))
+}
+
+/**
  * Find the smallest prefix cut that brings the retained tail under `trigger`.
  *
- * Two rows must stay in the tail: the newest human instruction and the newest
- * assistant reply. A cut may not start the tail on a tool result, because that
- * would orphan a result whose call was dropped. When no cut satisfies all of
- * that, the result is `blocked` and the caller must leave the request alone.
+ * The tail must keep the newest human user row and the newest assistant reply,
+ * and may not start on a tool result (that would orphan a result whose call was
+ * dropped). When no cut satisfies all of that, the result is `blocked` and the
+ * caller must leave the request alone.
  */
 export function trimToBudget(messages: readonly unknown[], trigger: number = DEFAULT_TRIGGER): TrimResult {
-  if (replyCount(messages) < trigger) return { cut: 0, blocked: false }
+  const total = replyCount(messages)
+  if (total < trigger) return { cut: 0, blocked: false }
 
-  const lastUser = lastIndexWhere(messages, (row) => row.role === "user")
+  const lastUser = lastIndexWhere(messages, isHumanUserRow)
   const lastAssistant = lastIndexWhere(messages, (row) => row.role === "assistant")
   if (lastAssistant < 0) return { cut: 0, blocked: true }
   const maxCut = lastUser >= 0 ? Math.min(lastUser, lastAssistant) : lastAssistant
 
+  let remaining = total
   for (let i = 0; i <= maxCut; i += 1) {
     const row = messages[i]
-    if (isObject(row) && row.role === "tool") continue
-    if (replyCount(messages.slice(i)) < trigger) return { cut: i, blocked: false }
+    if (remaining < trigger && !(isObject(row) && row.role === "tool")) {
+      return { cut: i, blocked: false }
+    }
+    remaining -= rowReplyCount(row)
   }
   return { cut: 0, blocked: true }
 }

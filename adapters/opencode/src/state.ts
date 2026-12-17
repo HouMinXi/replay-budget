@@ -3,8 +3,6 @@
 export interface CompactionRequest {
   /** Epoch milliseconds when the last compaction was requested. */
   readonly at: number
-  /** Reply count that triggered that request. */
-  readonly count: number
 }
 
 /**

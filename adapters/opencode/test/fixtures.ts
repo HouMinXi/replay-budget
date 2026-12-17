@@ -1,0 +1,6 @@
+export const user = (text = "hi") => ({ role: "user", content: [{ type: "text", text }] })
+export const text = (value = "ok") => ({ type: "text", text: value })
+export const call = (id) => ({ type: "tool-call", id, name: "read", input: {} })
+export const result = (id) => ({ role: "tool", content: [{ type: "tool-result", id }] })
+export const assistant = (...parts) => ({ role: "assistant", content: parts })
+export const syntheticUser = (value: string) => ({ role: "user", content: [{ type: "text", text: value }] })

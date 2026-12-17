@@ -17,6 +17,13 @@ export interface TurnCapRegistration {
   dispose(): Promise<void>
 }
 
+export interface TurnCapEventStream {
+  subscribe(options: {
+    types?: string[]
+    signal?: AbortSignal
+  }): AsyncIterable<{ type: string; data?: { sessionID?: string } }>
+}
+
 export interface TurnCapContext {
   readonly options?: unknown
   readonly session: {
@@ -27,6 +34,7 @@ export interface TurnCapContext {
     ): Promise<TurnCapRegistration>
     compact(input: { sessionID: string }): Promise<unknown>
   }
+  readonly event?: TurnCapEventStream
 }
 
 /**
@@ -46,29 +54,40 @@ export function registerTurnCap(
   if (!options.enabled) {
     return Promise.resolve({ dispose: async () => {} })
   }
+  if (options.providerIDs.length === 0 && options.modelIDs.length === 0) {
+    logger.warn?.("turn-cap: neither providerIDs nor modelIDs is configured; plugin stays idle")
+    return Promise.resolve({ dispose: async () => {} })
+  }
 
   const requests = new Map<string, CompactionRequest>()
   const lastCut = new Map<string, number>()
+  const forget = (sessionID: string) => {
+    requests.delete(sessionID)
+    lastCut.delete(sessionID)
+  }
 
   const handler = async (event: TurnCapEvent) => {
     try {
-      if (!isPoliced(event.model, options)) return
+      if (!isPoliced(event.model, options)) {
+        forget(event.sessionID)
+        return
+      }
       const replies = replyCount(event.messages)
       if (!isOverBudget(replies, options.trigger)) {
-        requests.delete(event.sessionID)
-        lastCut.delete(event.sessionID)
+        forget(event.sessionID)
         return
       }
 
       const now = Date.now()
       if (shouldRequestCompaction(requests.get(event.sessionID), replies, options.trigger, now, options.cooldownMs)) {
-        requests.set(event.sessionID, { at: now, count: replies })
+        requests.set(event.sessionID, { at: now })
         logger.info?.(
           `turn-cap: session ${event.sessionID} has ${replies} replies (trigger ${options.trigger}); requesting compaction`,
         )
         try {
           await ctx.session.compact({ sessionID: event.sessionID })
         } catch (error) {
+          requests.delete(event.sessionID)
           logger.warn?.(`turn-cap: compaction request failed for ${event.sessionID}: ${String(error)}`)
         }
       }
@@ -96,8 +115,27 @@ export function registerTurnCap(
     }
   }
 
+  const controller = new AbortController()
+  const eventStream = ctx.event
+  if (eventStream?.subscribe) {
+    void (async () => {
+      try {
+        for await (const event of eventStream.subscribe({
+          types: ["session.deleted", "session.archived"],
+          signal: controller.signal,
+        })) {
+          const sessionID = event.data?.sessionID
+          if (sessionID) forget(sessionID)
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) logger.warn?.(`turn-cap: event stream ended: ${String(error)}`)
+      }
+    })()
+  }
+
   return ctx.session.hook("context", handler).then((registration) => ({
     dispose: async () => {
+      controller.abort()
       requests.clear()
       lastCut.clear()
       await registration.dispose()
