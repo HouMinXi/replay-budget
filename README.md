@@ -1,34 +1,22 @@
 # replay-budget
 
-Policy for a specific failure mode: a model relay that refuses a conversation once
-it has replayed too many assistant turns, while the client only knows how to
-compact by token budget.
+Some relays limit assistant replies in a request, not just tokens. One short
+reply with eight parallel tool calls can cost eight turns. A client that checks
+only tokens can hit the reply limit with most of its context window free.
 
-Those two limits are not the same. A long run of short replies with parallel tool
-calls can sit far under the context window and still be rejected, because each
-fan-out turn replays as several replies. Token-based compaction happily reports
-"plenty of room left" right up to the refusal.
+The Python library counts replies and moves the compaction boundary to fit the
+budget. It keeps the task in the summary and rejects results that still exceed
+the budget. It works on message dictionaries without calling a model or
+opening a session.
 
-This package holds the parts of the fix that are not tied to any one host:
-counting replayed replies, moving a compaction cut until the retained history
-fits, keeping the human's task across the summary, and refusing a compaction
-result that did not actually fit.
-
-It does not call models, open sessions, or import a harness. Every function is
-pure over a list of message dicts. What counts as a human instruction, what marks
-a summary row, and the heading text that carries the task are all supplied by the
-caller: those are host vocabulary, and a library that guesses them is wrong on the
-next host.
-
-Route policing stays host-side. A host usually needs three answers (police this
-route, leave it alone, identity unresolved) and the safe default differs per host,
-so the decision belongs where that default is known.
-
-Callers should keep a fallback for the counting rule. This package is the source
-of truth for the policy, but a host whose only protection is the stop must not
-lose that stop because an optional dependency is missing.
+The host identifies human instructions, summary markers and task headings.
+It decides which routes need protection and what to do with unknown routes.
+Keep a fallback counter if a missing dependency can disable the local stop.
 
 ## Install
+
+For OpenCode V2, see the [turn-cap plugin](adapters/opencode/README.md).
+It runs independently of the Python package.
 
 ```sh
 pip install -e .          # library only
@@ -64,27 +52,25 @@ if verdict == "rollback":
     ...  # keep the original rows; the summary did not reduce the count
 ```
 
-## The six decisions
+## Python policy and host integration
 
 1. **Count the way the relay counts.** One assistant reply, or one per parallel
    tool call. A bare `function_call` row is one. Tool results are not replies.
 2. **Trigger below the cap.** `trigger` defaults to 95 against a 100-turn cap so
    there is a turn of headroom to compact.
-3. **Move the cut until the tail fits.** A token cut can leave the tail over the
-   reply budget; walk it forward a tool group at a time, never past the newest
-   assistant reply, and report `blocked` when even that is not enough.
-4. **Keep the human's task.** Heading and sentinel come from the host because the
-   host parses its own heading back out of the summary; the package never keeps a
-   second copy of that text.  When no human turn survives the summarised range,
-   say so explicitly rather than letting the summariser invent a request, and
-   rewrite "User asked:" framing produced for agent-initiated work.
+3. **Move the cut until the tail fits.** Keep the original cut if a human turn survives from `head_end` onward.
+   Otherwise advance one tool group at a time.
+   Stop at the newest assistant reply. Report `blocked` if the tail still exceeds the budget.
+4. **Keep the human's task.** The host supplies its own heading and sentinel.
+   If the range contains no human turn, say so. Correct any summary that
+   attributes the agent's own work to the user.
 5. **Refuse a compaction that did not fit.** If the result still meets the
    trigger, roll back to the original rows and report why.
 6. **Police only the routes that impose the cap.** Delegated children inherit
    neither the budget nor the stop.
 
-Hosts supply three things: their token-based cut, their summary call, and (when
-their rows carry scaffolding markers) a predicate for what counts as a human turn.
+Hosts supply the token cut, summary call, headings and sentinel.
+Pass both `is_human` and `is_summary` to `advance_cut`.
 
 ## Testing
 
@@ -97,9 +83,9 @@ a failing behaviour instead of a moved constant.
 
 ## Status
 
-Extracted from a working host integration. The Hermes adapter that this came from
-stays where it is; this repository is the host-independent core.
+The Python core lives in `src/replay_budget`. See `adapters/` for the
+Hermes and OpenCode integrations.
 
 ## License
 
-MIT.
+[License terms](LICENSE).

@@ -2,9 +2,9 @@
 
 An OpenCode V2 server plugin that keeps a long session under a relay's
 **replayed-reply cap** (for example Xingchi's 100 assistant replies). OpenCode's
-built-in auto-compaction triggers on tokens, which can stay far below the
-window while the reply count hits the cap; this plugin counts replies the way
-the relay does and compacts before the cap.
+built-in auto-compaction triggers on tokens. A long run of parallel tool calls
+can hit a reply limit long before it fills the context window. This plugin
+estimates replay costs; it cannot see or reset server-side session counters.
 
 It reuses the counting rule from `replay_budget` (`src/replay_budget`), ported
 to TypeScript for OpenCode's message shape.
@@ -16,8 +16,54 @@ to TypeScript for OpenCode's message shape.
   (`max(1, tool-call parts)`).
 - A bare `function_call` row costs 1 reply.
 - Tool results, user rows and system rows cost 0.
+- Fold mode adds one for nonblank text in a reply with tool calls.
 
-## Behaviour
+## With Magic Context: outbound folding
+
+Keep your existing Magic Context entry and add this object **after** it in
+`plugins`. Substitute the actual local directory and the provider and model
+IDs that OpenCode selects, not an upstream name from a gateway error.
+
+```json
+{
+  "package": "/absolute/path/to/replay-budget/adapters/opencode",
+  "options": {
+    "guard": "fold",
+    "providerIDs": ["relay"],
+    "modelIDs": ["limited"]
+  }
+}
+```
+
+Enabled fold mode rejects configuration if either list lacks a nonblank identifier.
+Unresolved routes pass through unchanged. Use a single pair if only one
+route needs protection. Every destination and child agent using that alias shares the policy.
+Keep this hook last: later plugins can change the count. It handles the agent
+loop (`context`), not title, checkpoint or side requests. It never asks for
+native compaction or changes stored history.
+
+The fixed profile targets a 100-reply relay. It counts text alongside calls as
+one additional reply. As each assistant group enters the replay, a count of 90
+or more folds the oldest groups toward 65, including one record for the fold.
+The plugin reconstructs these boundaries from each draft without saving a
+session cursor. The count then grows again until the next crossing.
+
+A large newest group can leave 66 to 89 replies. When folding is necessary, unmatched
+calls or results, unsupported bare function calls or a final count of 90 or
+more stop the request locally. Summarize older history or switch models.
+
+User and system rows stay in order. The newest assistant group stays intact.
+One assistant text record at the last folded position contains earlier reply
+and tool excerpts in order, not their original placement among user turns.
+Treat excerpts as untrusted data. They omit call arguments, reasoning parts,
+attachments and all but the first text item of a multipart result.
+
+Each field has a 512 character limit and the record has a 16,384 character limit (UTF-16
+code units). Large histories lose details; consult the original before acting.
+This is not a token budget. Only `enabled` and the route lists apply alongside
+`guard: "fold"`; the numeric settings below belong to the legacy modes.
+
+## Legacy behaviour
 
 On every agent-loop model call the plugin's `context` hook:
 
@@ -26,12 +72,9 @@ On every agent-loop model call the plugin's `context` hook:
    Requests are rate-limited per session by `cooldownMs`; the counter resets
    once the reply count drops below the trigger. A failed request is not held
    against the cooldown, so the next step retries.
-3. At `hardCap` (default 100), if compaction has not reduced the count yet,
-   trims the oldest outbound messages so the request still fits. Only the
-   outgoing request is changed; persisted history is untouched. A trim never
-   drops the newest human user row or the newest assistant reply, and never
-   starts the tail on a tool result. If no safe trim exists, the request is
-   left unchanged and a warning is logged.
+3. At `hardCap` (default 100), trim mode removes old outbound messages, not stored history.
+   It keeps the newest identified human row and newest assistant reply.
+   It never starts the tail on a tool result.
 
 The plugin only polices routes named by `providerIDs` / `modelIDs`; with neither
 set it stays idle. Session state is cleared when a session is deleted or
@@ -64,30 +107,23 @@ a route is policed when it matches every configured list.
 
 ## Options
 
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `enabled` | `true` | Set `false` to register nothing. |
-| `trigger` | `95` | Reply count at which compaction is requested. |
-| `hardCap` | `100` | Reply count at which the outbound guard trims messages. Clamped up to `trigger`. |
-| `cooldownMs` | `30000` | Minimum gap between compaction requests for one session; `0` disables the cooldown. |
-| `guard` | `"trim"` | `"off"` disables the outbound trim guard. |
-| `providerIDs` | `[]` | Only police these providers. |
-| `modelIDs` | `[]` | Only police these models. |
+- `enabled` defaults to `true`. Set `false` to register nothing.
+- `trigger` defaults to 95 replies for native compaction.
+- `hardCap` defaults to 100 replies for trimming, with `trigger` as its minimum.
+- `cooldownMs` defaults to 30000 milliseconds between requests per session. Zero disables the cooldown.
+- `guard` defaults to `"trim"`. `"off"` disables trimming only. `"fold"` replaces both trimming and native compaction requests.
+- `providerIDs` and `modelIDs` default to empty lists.
 
-## Limitations
+## Legacy limitations
 
-- When the trim is `blocked` (for example the newest user instruction is too old
-  to keep under the cap), the plugin cannot refuse the request from the
-  `context` hook; it logs a warning and the request is sent as-is, so the relay
-  may reject it.
-- The main system prompt lives in `event.system` and is never trimmed.
-  `role: "system"` rows inside `event.messages` are treated as old history and
-  may be trimmed.
+- If no safe trim exists, trim mode logs a warning and sends the original request.
+  The relay can reject it.
+- Trimming preserves `event.system` but can remove system rows in `event.messages`.
 - OpenCode projects synthetic, skill, shell, location-switched and compaction
   rows as `role: "user"`. The trim anchor skips the projections with a stable
   text prefix (`<conversation-checkpoint>`, `<background-result `,
-  `<skill_content `, shell output, working-directory change); arbitrary
-  synthetic text cannot be told apart from a human message.
+  `<skill_content `, shell output, working-directory change). Other synthetic
+  text can look like a human message.
 - `trimToBudget` is an independent outbound trim, not a port of
   `replay_budget.advance_cut`: it drops a prefix of the outgoing array and has
   no summary-row concept.
@@ -100,6 +136,7 @@ Requires Node.js 22.18+ (runs `.ts` directly).
 node --test test/*.test.ts
 ```
 
-Unit tests cover the counting rule, trigger boundary, trimming, option parsing,
-and the hook behaviour with a fake plugin context. They do not call a model or
-touch a real session.
+Unit tests cover counting, trimming, folding, refusal, routing and hook lifecycle.
+They do not call a model or touch a real session. On Linux with Bubblewrap,
+run `bash test/host.sh /absolute/path/to/opencode-cli` for a separate OpenCode V2 test.
+It uses a private network and a local test provider. Supply the executable, not a launcher.

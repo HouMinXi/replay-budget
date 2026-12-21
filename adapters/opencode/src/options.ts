@@ -5,7 +5,7 @@ export interface TurnCapOptions {
   readonly trigger: number
   readonly hardCap: number
   readonly cooldownMs: number
-  readonly guard: "trim" | "off"
+  readonly guard: "trim" | "off" | "fold"
   readonly providerIDs: readonly string[]
   readonly modelIDs: readonly string[]
 }
@@ -26,6 +26,12 @@ function stringList(value: unknown): string[] {
 
 export function parseOptions(raw: unknown): TurnCapOptions {
   const input = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {}
+  const fold = input.guard === "fold"
+  const providerIDs = stringList(input.providerIDs)
+  const modelIDs = stringList(input.modelIDs)
+  if (fold && input.enabled !== false && ![providerIDs, modelIDs].every((list) => list.some((id) => id.trim()))) {
+    throw new Error("turn-cap: fold requires both providerIDs and modelIDs")
+  }
   const trigger = positiveInt(input.trigger, DEFAULT_TRIGGER)
   const hardCap = Math.max(positiveInt(input.hardCap, DEFAULT_HARD_CAP), trigger)
   return {
@@ -33,24 +39,30 @@ export function parseOptions(raw: unknown): TurnCapOptions {
     trigger,
     hardCap,
     cooldownMs: nonNegativeInt(input.cooldownMs, DEFAULT_COOLDOWN_MS),
-    guard: input.guard === "off" ? "off" : "trim",
-    providerIDs: stringList(input.providerIDs),
-    modelIDs: stringList(input.modelIDs),
+    guard: fold ? "fold" : input.guard === "off" ? "off" : "trim",
+    providerIDs,
+    modelIDs,
   }
 }
 
 /**
  * A route is policed only when at least one allowlist is configured and the
- * model matches it. An unresolved model identity stays policed (fail-closed);
+ * model matches it. Legacy guards police unresolved routes. Folding requires
+ * an explicit provider and model;
  * without any allowlist the plugin stays idle so unrelated providers are not
  * compacted.
  */
-export function isPoliced(
-  model: { providerID?: string; id?: string } | undefined,
-  options: TurnCapOptions,
-): boolean {
+export function isPoliced(model: { providerID?: string; id?: string } | undefined, options: TurnCapOptions): boolean {
   const hasAllowlist = options.providerIDs.length > 0 || options.modelIDs.length > 0
   if (!hasAllowlist) return false
+  if (options.guard === "fold") {
+    return (
+      !!model?.providerID &&
+      !!model.id &&
+      options.providerIDs.includes(model.providerID) &&
+      options.modelIDs.includes(model.id)
+    )
+  }
   if (!model) return true
   if (
     options.providerIDs.length > 0 &&
