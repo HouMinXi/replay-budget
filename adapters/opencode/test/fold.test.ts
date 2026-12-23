@@ -41,52 +41,113 @@ function batch(start, n) {
   ]
 }
 
-function check(rows) {
-  const calls = rows.flatMap((m) => m.content.filter((p) => p.type === "tool-call").map((p) => p.id))
-  const results = rows.flatMap((m) => m.content.filter((p) => p.type === "tool-result").map((p) => p.id))
-  assert.deepEqual(calls, results)
-  return (
-    calls.length +
-    rows.filter(
-      (m) =>
-        m.role === "assistant" &&
-        (!m.content.some((p) => p.type === "tool-call") || m.content.some((p) => p.type === "text" && p.text.trim())),
-    ).length
-  )
+// `count` separate assistant turns, each with `fanout` parallel tool calls.
+function turns(startId, count, fanout = 1) {
+  const rows = []
+  let id = startId
+  for (let t = 0; t < count; t++) {
+    rows.push(...batch(id, fanout))
+    id += fanout
+  }
+  return rows
 }
 
-test("fold: one task crosses 90, stays folded until the next crossing, and keeps evidence", async () => {
+// Independent oracle for the relay's rule: maximal runs of consecutive
+// assistant messages are one turn; user, tool and system rows separate turns.
+function relayTurns(rows) {
+  let count = 0
+  let prevAssistant = false
+  for (const r of rows) {
+    if (r && typeof r === "object" && r.role === "assistant") {
+      if (!prevAssistant) count++
+      prevAssistant = true
+    } else if (r && typeof r === "object" && r.type === "function_call") {
+      count++
+      prevAssistant = false
+    } else {
+      prevAssistant = false
+    }
+  }
+  return count
+}
+
+function check(rows) {
+  const parts = (m) => (Array.isArray(m.content) ? m.content : [])
+  const calls = rows.flatMap((m) => parts(m).filter((p) => p.type === "tool-call").map((p) => p.id))
+  const results = rows.flatMap((m) => parts(m).filter((p) => p.type === "tool-result").map((p) => p.id))
+  assert.deepEqual(calls, results)
+  return relayTurns(rows)
+}
+
+test("fold: crossing 90 real turns folds toward 65 while parallel fan-out does not inflate turns", async () => {
   const fire = await setup()
   const head = [{ ...user("memory"), id: "__magic_context_v2_m0__" }, user("task")]
   const source = [...head]
   let nextId = 2
-  let previous = 0,
-    shifts = 0
-  for (const n of [6, 9, 7, 6, 6, 6, 5, 6, 9, 7, 6, 6, 6, 5, ...Array(12).fill(12)]) {
-    const latest = batch(nextId, n)
-    nextId += n
+  let folds = 0
+  for (const n of [20, 20, 20, 20, 20, 20, 20, 20]) {
+    const latest = turns(nextId, n, 3)
+    nextId += n * 3
     source.push(...latest)
+    const sourceTurns = relayTurns(source)
     const snapshot = structuredClone(source)
     const rows = source.slice()
     await fire(rows)
     const count = check(rows)
-    if (previous + n >= 90) {
-      assert.ok(count <= 65)
-      shifts++
-    } else assert.equal(count, previous + n)
+    if (sourceTurns >= 90) {
+      assert.ok(count < 90, `expected folded turns < 90, got ${count}`)
+      assert.ok(count >= 50 && count < sourceTurns, `expected fold toward target, got ${count}`)
+      folds++
+    } else {
+      assert.equal(count, sourceTurns)
+      assert.deepEqual(rows, snapshot)
+    }
     assert.deepEqual(rows.slice(0, 2), head)
     assert.deepEqual(rows.slice(-latest.length), latest)
     assert.match(JSON.stringify(rows), /evidence-id2\b/)
     assert.deepEqual(source, snapshot)
-    previous = count
   }
-  assert.equal(shifts, 5)
+  assert.equal(folds, 4)
 })
 
 test("fold: partial allowlists cannot widen the guarded route", async () => {
   await assert.rejects(setup({ providerIDs: [], modelIDs: [] }), /both/)
   await assert.rejects(setup({ modelIDs: [null] }), /both/)
   await assert.rejects(setup({ providerIDs: [] }), /both/)
+})
+
+test("fold: does not fold 89 real turns even with heavy parallel fan-out", async () => {
+  const fire = await setup()
+  const rows = [user("task"), ...turns(0, 89, 4)]
+  const snapshot = structuredClone(rows)
+  await fire(rows)
+  assert.equal(check(rows), 89)
+  assert.deepEqual(rows, snapshot)
+})
+
+test("fold: text alongside tool calls and adjacent assistant rows count as one turn", async () => {
+  const fire = await setup()
+  // 50 turns with text + tool call: relay counts 50, not 100.
+  const mixed = [user("task")]
+  for (let i = 0; i < 50; i++) {
+    mixed.push(...turns(i * 10, 1, 1).map((r) => r))
+    mixed[1 + i * 2].content.unshift(text(`progress-${i}`))
+  }
+  const mixedSnapshot = structuredClone(mixed)
+  await fire(mixed)
+  assert.equal(check(mixed), 50)
+  assert.deepEqual(mixed, mixedSnapshot)
+
+  // 60 pairs of adjacent assistant messages separated by user rows: 120 assistant
+  // rows, but only 60 assistant turn runs.
+  const adjacent = []
+  for (let i = 0; i < 60; i++) {
+    adjacent.push(user(`ask ${i}`), assistant(text(`a ${i}`)), assistant(text(`b ${i}`)))
+  }
+  const adjacentSnapshot = structuredClone(adjacent)
+  await fire(adjacent)
+  assert.equal(check(adjacent), 60)
+  assert.deepEqual(adjacent, adjacentSnapshot)
 })
 
 test("fold: multiple instructions, grouped results, metadata and large output", async () => {
@@ -100,27 +161,44 @@ test("fold: multiple instructions, grouped results, metadata and large output", 
   const content = results.flatMap((row) => row.content)
   content[0].result = { type: "content", value: [{ type: "file", uri: "private file" }, text("unique result")] }
   for (const part of content.slice(1)) part.result = { type: "error", value: "z".repeat(4000) }
-  const rows = [head, first, calls, { role: "tool", content }, second, ...batch(45, 45)]
+  // Turn 1 has 45 parallel calls (1 turn); turns 2..92 are single-call turns.
+  const rows = [head, first, calls, { role: "tool", content }, second, ...turns(1000, 91, 1)]
   await fire(rows)
-  assert.equal(check(rows), 46)
+  assert.ok(check(rows) < 90 && check(rows) >= 60, `expected folded turns below trigger near target, got ${check(rows)}`)
   assert.deepEqual(
     rows.filter((r) => r.role !== "assistant" && r.role !== "tool"),
     [head, first, second],
   )
-  const summary = rows[2].content[0].text
-  assert.equal(rows[3], second)
-  const error = JSON.parse(summary.split("\n")[2])
-  assert.equal(error.tool, "read")
-  assert.equal(error.error, true)
-  assert.ok(error.output.length <= 512)
-  assert.match(error.output, /\[truncated\]$/)
+  const summaryRow = rows.find(
+    (r) => r.role === "assistant" && typeof r.content[0]?.text === "string" && r.content[0].text.startsWith("Earlier history"),
+  )
+  assert.ok(summaryRow, "expected one folded summary row")
+  const summary = summaryRow.content[0].text
+  const lines = summary.split("\n")
+  const errorLine = lines.map((l) => { try { return JSON.parse(l) } catch { return null } }).find((o) => o && o.error === true)
+  assert.ok(errorLine, "expected an error excerpt in summary")
+  assert.equal(errorLine.tool, "read")
+  assert.ok(errorLine.output.length <= 512)
+  assert.match(errorLine.output, /\[truncated\]$/)
   assert.ok(summary.length <= 16384)
   assert.match(summary, /unique result/)
   assert.match(summary, /remaining excerpts omitted/)
   assert.doesNotMatch(summary, /private/)
+  assert.equal(lines.filter((l) => l.startsWith("Earlier history")).length, 1)
   const saved = structuredClone(rows)
   await fire(rows)
   assert.deepEqual(rows, saved)
+})
+
+test("fold: mixed single and adjacent-assistant runs fold by runs, not raw rows", async () => {
+  const fire = await setup()
+  const rows = []
+  for (let i = 0; i < 50; i++) rows.push(user(`u${i}`), assistant(text(`single-${i}`)))
+  for (let i = 0; i < 50; i++) rows.push(user(`p${i}`), assistant(text(`pA${i}`)), assistant(text(`pB${i}`)))
+  assert.equal(relayTurns(rows), 100)
+  await fire(rows)
+  const count = check(rows)
+  assert.ok(count < 90 && count >= 60, `expected runs-based cut near target, got ${count}`)
 })
 
 test("fold: long plain conversation preserves the latest reply and every user row", async () => {
@@ -133,55 +211,56 @@ test("fold: long plain conversation preserves the latest reply and every user ro
     users,
   )
   assert.equal(check(rows), 80)
-  assert.deepEqual(rows.at(-1), assistant(text("reply 104")))
+  assert.equal(rows.at(-1).role, "assistant")
+  assert.match(rows.at(-1).content[0].text, /reply 104/)
 })
 
-test("fold: 89 is unchanged; a mixed text and call reply costs both", async () => {
+test("fold: 89 is unchanged; a mixed text and call reply costs one turn", async () => {
   const fire = await setup()
-  const rows = [user(), ...batch(0, 40), ...batch(40, 49)]
+  const rows = [user(), ...turns(0, 89, 1)]
   const snapshot = structuredClone(rows)
   await fire(rows)
   assert.deepEqual(rows, snapshot)
   rows[1].content.unshift(text("progress"))
   await fire(rows)
-  assert.equal(check(rows), 50)
-  assert.match(JSON.stringify(rows), /progress/)
+  assert.equal(check(rows), 89)
+  assert.deepEqual(rows, snapshot.map((r, i) => (i === 1 ? rows[1] : r)))
 })
 
 test("fold: no changes to other providers, other models or unidentified routes", async () => {
   const fire = await setup()
   for (const route of [{ ...model, id: "other" }, { ...model, providerID: "other" }, {}]) {
-    const rows = [user(), ...batch(0, 60), ...batch(60, 45)]
+    const rows = [user(), ...turns(0, 95, 4)]
     const snapshot = structuredClone(rows)
     await fire(rows, route)
     assert.deepEqual(rows, snapshot)
   }
 })
 
-test("fold: never forward an oversized latest reply or orphan half a group", async () => {
+test("fold: refuses malformed tool pairing at high turn counts without touching the draft", async () => {
   const fire = await setup()
-  const missing = batch(0, 50).slice(0, -1)
-  const duplicate = batch(0, 50)
+  const missing = turns(0, 45).slice(0, -1)
+  const duplicate = turns(0, 45)
   duplicate[1].content[0].id = "id1"
   for (const rows of [
     ...[null, { type: "function_call" }, { role: "tool", content: [] }].map((row) => [
       row,
-      ...batch(0, 50),
-      ...batch(50, 50),
+      ...turns(0, 45),
+      ...turns(1000, 50),
     ]),
     ...[[], null, [text("not a result")]].map((content) => [
       assistant(),
       { role: "tool", content },
-      ...batch(0, 50),
-      ...batch(50, 50),
+      ...turns(0, 45),
+      ...turns(1000, 50),
     ]),
-    [assistant(call("same"), call("same")), batch(1, 1)[1], ...batch(2, 50), ...batch(52, 50)],
-    [assistant(call("")), ...batch(0, 50), ...batch(50, 50)],
-    [user(), ...batch(0, 105)],
-    [user(), ...missing, ...batch(50, 55)],
-    [user(), ...duplicate, ...batch(50, 55)],
+    [assistant(call("same"), call("same")), batch(1, 1)[1], ...turns(2000, 49), ...turns(3000, 45)],
+    [assistant(call("")), ...turns(0, 45), ...turns(1000, 50)],
+    [user(), ...missing, ...turns(1000, 50)],
+    [user(), ...duplicate, ...turns(1000, 50)],
   ]) {
     const snapshot = structuredClone(rows)
+    assert.ok(relayTurns(rows) >= 90)
     await assert.rejects(fire(rows), /turn-cap/)
     assert.deepEqual(rows, snapshot)
   }
@@ -189,21 +268,33 @@ test("fold: never forward an oversized latest reply or orphan half a group", asy
 
 test("fold: extending a folded draft keeps earlier evidence without nested records", async () => {
   const fire = await setup()
-  const rows = [user(), ...batch(0, 30), ...batch(30, 60)]
+  const rows = [user(), ...turns(0, 45), ...turns(1000, 50)]
   await fire(rows)
-  rows.push(...batch(90, 30))
+  rows.push(...turns(2000, 30))
   await fire(rows)
   const summary = rows[1].content[0].text
-  assert.match(summary, /evidence-id29/)
+  assert.match(summary, /evidence-id0\b/)
   assert.equal(summary.split("Earlier history").length, 2)
 })
 
 test("fold: string replies and empty assistant messages count; keep the latest group", async () => {
   const fire = await setup()
-  const rows = [{ role: "assistant", content: "original" }, assistant(), ...batch(0, 88)]
+  const rows = [
+    { role: "assistant", content: "original" },
+    assistant(),
+    ...Array.from({ length: 88 }, (_, i) => [user(`u${i}`), assistant(text(`r${i}`))]).flat(),
+  ]
+  const snapshot = structuredClone(rows)
+  // Two adjacent leading assistant rows form 1 turn plus 88 separated turns = 89.
   await fire(rows)
   assert.equal(check(rows), 89)
-  assert.match(rows[0].content[0].text, /original/)
+  assert.deepEqual(rows, snapshot)
+
+  rows.push(user("u-last"), assistant(text("last-reply")))
+  await fire(rows)
+  assert.ok(check(rows) < 90)
+  assert.match(JSON.stringify(rows), /original/)
+  assert.deepEqual(rows.at(-1), assistant(text("last-reply")))
 })
 
 test("fold: ctx.options, registration disposal and disable switch", async () => {

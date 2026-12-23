@@ -42,8 +42,12 @@ try {
     "seed/index.ts",
     `export default { id: 'seed', async setup(ctx) {
     await ctx.session.hook('context', draft => {
-      const rows = Array.from({length: 90}, (_, i) => ({role: 'assistant', content: [{type:'text', text:'answer-' + i}]}))
-      if (process.env.BROKEN) rows[0].content = [{type:'tool-call', id:'missing', name:'read', input:{}}]
+      const rows = []
+      for (let i = 0; i < 90; i++) {
+        rows.push({role: 'user', content: [{type:'text', text:'question-' + i}]})
+        rows.push({role: 'assistant', content: [{type:'text', text:'answer-' + i}]})
+      }
+      if (process.env.BROKEN) rows[1].content = [{type:'tool-call', id:'missing', name:'read', input:{}}]
       draft.messages.unshift(...rows)
     })
   } }`,

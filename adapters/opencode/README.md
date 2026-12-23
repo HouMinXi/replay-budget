@@ -11,12 +11,22 @@ to TypeScript for OpenCode's message shape.
 
 ## Counting rule
 
+Legacy `trim` mode (the `replyCount` policy shared with `replay_budget`):
+
 - An assistant message costs 1 reply.
 - An assistant message that fans out to N parallel tool calls costs N replies
   (`max(1, tool-call parts)`).
 - A bare `function_call` row costs 1 reply.
 - Tool results, user rows and system rows cost 0.
-- Fold mode adds one for nonblank text in a reply with tool calls.
+
+Fold mode (`guard: "fold"`) counts **assistant turns**, matching Xingchi's relay
+as measured on 2026-12-23 (`gpt-6.3-astra` and `gpt-6.1-sol` both passed 99 turns
+and rejected 100 with HTTP 400):
+
+- One turn per maximal run of consecutive assistant rows.
+- Parallel tool calls inside one reply do not multiply the turn count.
+- Text alongside tool calls in the same reply adds no extra turn.
+- Tool results, user rows and system rows separate turns and cost 0.
 
 ## With Magic Context: outbound folding
 
@@ -42,15 +52,18 @@ Keep this hook last: later plugins can change the count. It handles the agent
 loop (`context`), not title, checkpoint or side requests. It never asks for
 native compaction or changes stored history.
 
-The fixed profile targets a 100-reply relay. It counts text alongside calls as
-one additional reply. As each assistant group enters the replay, a count of 90
-or more folds the oldest groups toward 65, including one record for the fold.
+The fixed fold profile targets a 100-turn relay cap. It counts one turn per
+maximal run of consecutive assistant rows (verified on Xingchi on 2026-12-23:
+99 turns pass and 100 turns are refused; reducing outbound turns on an already
+rejected session makes the next request succeed on that replay-count cap).
+As each assistant group enters the replay, a count of 90 turns or more folds
+the oldest groups toward 65, including one record for the fold.
 The plugin reconstructs these boundaries from each draft without saving a
 session cursor. The count then grows again until the next crossing.
 
-A large newest group can leave 66 to 89 replies. When folding is necessary, unmatched
-calls or results, unsupported bare function calls or a final count of 90 or
-more stop the request locally. Summarize older history or switch models.
+A large newest group can leave 66 to 89 turns. When folding is necessary,
+unmatched calls or results, unsupported bare function calls or a final count
+of 90 or more turns stop the request locally. Summarize older history or switch models.
 
 User and system rows stay in order. The newest assistant group stays intact.
 One assistant text record at the last folded position contains earlier reply
