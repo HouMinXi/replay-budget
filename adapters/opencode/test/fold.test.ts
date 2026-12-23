@@ -207,7 +207,7 @@ test("fold: mixed single and adjacent-assistant runs fold by runs, not raw rows"
   assert.ok(count >= MIN_FOLDED_TURNS && count < 95, `expected runs-based cut in [${MIN_FOLDED_TURNS}, 95), got ${count} from ${before}`)
 })
 
-test("fold: summary keeps array text excerpts from normal and adjacent zero-unit groups", async () => {
+test("fold: summary keeps all folded array text excerpts in order from normal and zero-unit groups", async () => {
   const fire = await setup({ trigger: 90 })
   const rows = []
   // Each block has 1 user row and 2 adjacent assistant rows: 1 turn per block (25 turns).
@@ -215,11 +215,11 @@ test("fold: summary keeps array text excerpts from normal and adjacent zero-unit
   for (let i = 0; i < 25; i++) {
     rows.push(user(`u${i}`), assistant(text(`first-evidence-${i}`)), assistant(text(`adjacent-evidence-${i}`)))
   }
-  // 70 tool turns, first one merges with block 24 second assistant: 25 + 69 = 94 turns total.
-  rows.push(...turns(0, 70, 1))
-  assert.equal(rows.length, 25 * 3 + 70 * 2)
+  // 150 tool turns, first one merges with block 24 second assistant: 25 + 149 = 174 turns.
+  rows.push(...turns(0, 150, 1))
+  assert.equal(rows.length, 25 * 3 + 150 * 2)
   const usersBefore = rows.filter((r) => r.role === "user")
-  assert.equal(check(rows), 94)
+  assert.equal(check(rows), 174)
   await fire(rows)
   assert.ok(check(rows) >= MIN_FOLDED_TURNS && check(rows) < 90, `expected folded turns in [${MIN_FOLDED_TURNS}, 90), got ${check(rows)}`)
   assert.deepEqual(
@@ -241,10 +241,13 @@ test("fold: summary keeps array text excerpts from normal and adjacent zero-unit
       }
     })
     .filter((o) => o && typeof o === "object")
-  // All folded assistant rows above use array text parts (never string content).
   const replies = records.filter((o) => typeof o.reply === "string").map((o) => o.reply)
-  assert.ok(replies.includes("first-evidence-0"), "expected array text excerpt from a normal folded group")
-  assert.ok(replies.includes("adjacent-evidence-0"), "expected array text excerpt from a units=0 adjacent folded group")
+  // All 25 blocks sit before the first crossing at 90 units (they hold only 25 units),
+  // and reaching target 65 removes >= 26 units (> 25), so every block is folded regardless
+  // of exact cut. Every reply excerpt must therefore appear once, in original order.
+  const expectedReplies = []
+  for (let i = 0; i < 25; i++) expectedReplies.push(`first-evidence-${i}`, `adjacent-evidence-${i}`)
+  assert.deepEqual(replies, expectedReplies)
 })
 
 test("fold: long plain conversation preserves the latest reply and every user row", async () => {

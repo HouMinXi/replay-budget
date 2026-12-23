@@ -166,10 +166,7 @@ function planCut(groups: Group[], trigger: number, target: number) {
 }
 
 /** Replace old groups in the outgoing draft only after all checks pass. */
-export function foldReplay(
-  rows: unknown[],
-  limits: FoldLimits = { trigger: 95, hardCap: 100 },
-): void {
+export function foldReplay(rows: unknown[], limits: FoldLimits): void {
   const { trigger, hardCap } = limits
   const target = deriveTarget(trigger)
   if (replayTurnCount(rows) < trigger) return
