@@ -16,6 +16,14 @@ function positiveInt(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback
 }
 
+function foldIntOption(value: unknown, fallback: number, name: string): number {
+  if (value === undefined) return fallback
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`turn-cap: fold ${name} must be an integer`)
+  }
+  return value
+}
+
 function nonNegativeInt(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : fallback
 }
@@ -32,8 +40,18 @@ export function parseOptions(raw: unknown): TurnCapOptions {
   if (fold && input.enabled !== false && ![providerIDs, modelIDs].every((list) => list.some((id) => id.trim()))) {
     throw new Error("turn-cap: fold requires both providerIDs and modelIDs")
   }
-  const trigger = positiveInt(input.trigger, DEFAULT_TRIGGER)
-  const hardCap = Math.max(positiveInt(input.hardCap, DEFAULT_HARD_CAP), trigger)
+  let trigger: number
+  let hardCap: number
+  if (fold && input.enabled !== false) {
+    trigger = foldIntOption(input.trigger, DEFAULT_TRIGGER, "trigger")
+    hardCap = foldIntOption(input.hardCap, DEFAULT_HARD_CAP, "hardCap")
+    if (trigger < 10 || hardCap < 12 || trigger >= hardCap) {
+      throw new Error("turn-cap: fold requires 10 <= trigger < hardCap with hardCap >= 12")
+    }
+  } else {
+    trigger = positiveInt(input.trigger, DEFAULT_TRIGGER)
+    hardCap = Math.max(positiveInt(input.hardCap, DEFAULT_HARD_CAP), trigger)
+  }
   return {
     enabled: input.enabled !== false,
     trigger,

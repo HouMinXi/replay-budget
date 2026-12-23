@@ -31,7 +31,7 @@ try {
     settings,
     models: { limited: { name: "limited", limit: { context: 200000 } } },
   }
-  const options = { guard: "fold", providerIDs: ["relay"], modelIDs: ["limited"] }
+  const options = { guard: "fold", trigger: 90, providerIDs: ["relay"], modelIDs: ["limited"] }
   const plugins = ["/tmp/seed", { package: "/adapter", options }]
   const model = "relay/limited"
   writeFileSync(

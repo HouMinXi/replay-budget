@@ -55,22 +55,25 @@ Keep this hook last: later plugins can change the count. It handles the agent
 loop (`context`), not title, checkpoint or side requests. It never asks for
 native compaction or changes stored history.
 
-The fixed fold profile targets a 100-turn relay cap. It counts one turn per
-maximal run of consecutive assistant rows (verified on Xingchi on 2026-12-23:
-99 turns pass and 100 turns are refused; reducing outbound turns on an already
-rejected session makes the next request succeed on that replay-count cap).
-As each assistant group enters the replay, a count of 90 turns or more folds
-the oldest groups toward 65 and writes one assistant record for the fold.
-The plugin reconstructs these boundaries from each draft without saving a
-session cursor: turns after the cut stay unfolded and the count grows again
-until the next crossing.
+Fold mode targets a relay replay-turn cap configured by `trigger` and `hardCap`
+(defaults: `trigger` 95, `hardCap` 100, matching Xingchi's 100-turn cap verified
+on 2026-12-23 where 99 turns pass and 100 turns are refused). It counts one turn
+per maximal run of consecutive assistant rows. Reducing outbound turns on an
+already rejected session makes the next request succeed on that replay-count cap.
+As each assistant group enters the replay, a count of `trigger` turns or more
+folds the oldest groups toward a derived target and writes one assistant record
+for the fold. The derived target is `min(65, floor(0.75 * trigger))`: it is 65 for
+any `trigger` from 87 to 99 and scales down automatically below 87. The plugin
+reconstructs boundaries from each draft without saving a session cursor: turns
+after the cut stay unfolded and the count grows again until the next crossing.
 
-Depending on where the cut lands, a folded draft can fall slightly below 65
-(for example 64 when the assistant record shares a relay turn with the next
-assistant row) or leave up to 89 turns after the reconstructed crossing.
-When folding is necessary, unmatched calls or results, unsupported bare
-function calls or a final count of 90 or more turns stop the request locally.
-Summarize older history or switch models.
+Depending on where the cut lands, a folded draft can fall slightly below the
+target (for example 64 with default settings when the assistant record shares a
+relay turn with the next assistant row) or leave up to `trigger - 1` turns after
+the reconstructed crossing. When folding is necessary, unmatched calls or
+results, unsupported bare function calls, or a final count of `trigger` or more
+turns (or `hardCap` or more) stop the request locally. Summarize older history or
+switch models.
 
 User and system rows stay in order. The newest assistant group stays intact.
 One assistant text record at the last folded position contains earlier reply
@@ -80,8 +83,8 @@ attachments and all but the first text item of a multipart result.
 
 Each field has a 512 character limit and the record has a 16,384 character limit (UTF-16
 code units). Large histories lose details; consult the original before acting.
-This is not a token budget. Only `enabled` and the route lists apply alongside
-`guard: "fold"`; the numeric settings below belong to the legacy modes.
+This is not a token budget. `enabled`, the route lists, `trigger` and `hardCap` apply alongside
+`guard: "fold"`; `cooldownMs` belongs to the legacy modes.
 
 ## Legacy behaviour
 
@@ -128,8 +131,8 @@ a route is policed when it matches every configured list.
 ## Options
 
 - `enabled` defaults to `true`. Set `false` to register nothing.
-- `trigger` defaults to 95 replies for native compaction.
-- `hardCap` defaults to 100 replies for trimming, with `trigger` as its minimum.
+- `trigger` defaults to 95. In legacy modes this is the native-compaction reply count; with `guard: "fold"` it is the assistant-turn count that starts folding. In fold mode it must be an integer with `10 <= trigger < hardCap`.
+- `hardCap` defaults to 100. In legacy modes it is the trimming reply cap (`trigger` minimum); with `guard: "fold"` it is the hard turn ceiling (`>= 12`, must exceed `trigger`). Invalid numeric settings in fold mode throw at registration instead of falling back.
 - `cooldownMs` defaults to 30000 milliseconds between requests per session. Zero disables the cooldown.
 - `guard` defaults to `"trim"`. `"off"` disables trimming only. `"fold"` replaces both trimming and native compaction requests.
 - `providerIDs` and `modelIDs` default to empty lists.

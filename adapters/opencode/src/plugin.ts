@@ -59,7 +59,7 @@ export function registerTurnCap(
   if (options.guard === "fold") {
     // Do not swallow a refusal: passing the original draft defeats the guard.
     return ctx.session.hook("context", async ({ model, messages }) => {
-      if (isPoliced(model, options)) foldReplay(messages)
+      if (isPoliced(model, options)) foldReplay(messages, { trigger: options.trigger, hardCap: options.hardCap })
     })
   }
   if (options.providerIDs.length === 0 && options.modelIDs.length === 0) {

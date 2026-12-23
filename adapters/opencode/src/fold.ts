@@ -1,7 +1,7 @@
 import { isObject } from "./policy.ts"
 
-const TRIGGER = 90
-const TARGET = 65
+const MAX_TARGET = 65
+const TARGET_RATIO = 0.75
 const RECORD_LIMIT = 16_384
 const OMITTED = "[remaining excerpts omitted]"
 // Only reuse our own, unchanged record if a caller extends the same draft.
@@ -140,26 +140,41 @@ function record(rows: unknown[], folded: Group[]) {
   return row
 }
 
-function planCut(groups: Group[]) {
+export interface FoldLimits {
+  readonly trigger: number
+  readonly hardCap: number
+}
+
+function deriveTarget(trigger: number): number {
+  // Not exposed directly so a smaller trigger always keeps target < trigger.
+  return Math.min(MAX_TARGET, Math.floor(trigger * TARGET_RATIO))
+}
+
+function planCut(groups: Group[], trigger: number, target: number) {
   // Reconstruct the high/low water marks from this draft alone. An append
   // keeps the same prefix until the next crossing, even after a reload.
   let cut = 0
   let units = 0
   for (const [index, group] of groups.entries()) {
     units += group.units
-    if (units < TRIGGER || index === 0) continue
+    if (units < trigger || index === 0) continue
     if (cut === 0) units++ // the record itself
-    while (units > TARGET && cut < index) units -= groups[cut++].units
+    while (units > target && cut < index) units -= groups[cut++].units
   }
-  if (!cut || units >= TRIGGER) refuse()
+  if (!cut || units >= trigger) refuse()
   return cut
 }
 
 /** Replace old groups in the outgoing draft only after all checks pass. */
-export function foldReplay(rows: unknown[]): void {
-  if (replayTurnCount(rows) < TRIGGER) return
+export function foldReplay(
+  rows: unknown[],
+  limits: FoldLimits = { trigger: 95, hardCap: 100 },
+): void {
+  const { trigger, hardCap } = limits
+  const target = deriveTarget(trigger)
+  if (replayTurnCount(rows) < trigger) return
   const groups = groupsOf(rows)
-  const folded = groups.slice(0, planCut(groups))
+  const folded = groups.slice(0, planCut(groups, trigger, target))
   const draft: unknown[] = []
   let cursor = 0
   for (const { start, end } of folded) {
@@ -168,8 +183,9 @@ export function foldReplay(rows: unknown[]): void {
   }
   draft.push(record(rows, folded))
   while (cursor < rows.length) draft.push(rows[cursor++])
-  // Intentional fail-closed guard: refuse if any future cut change leaves an over-cap draft.
-  if (replayTurnCount(draft) >= TRIGGER) refuse()
+  // Intentional fail-closed guards: refuse if a future cut change leaves an over-cap draft.
+  const draftTurns = replayTurnCount(draft)
+  if (draftTurns >= trigger || draftTurns >= hardCap) refuse()
   rows.length = 0
   for (const row of draft) rows.push(row)
 }

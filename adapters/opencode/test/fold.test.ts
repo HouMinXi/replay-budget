@@ -79,13 +79,13 @@ function check(rows) {
   return relayTurns(rows)
 }
 
-// Non-throwing fold leaves between TARGET - 1 (64) and TRIGGER - 1 (89) turns:
-// planCut keeps 64 units for uncut groups from cut onward plus one record unit,
-// and the assistant record can merge with at most one following assistant row.
+// Non-throwing fold leaves between MIN_FOLDED_TURNS (64) and trigger - 1 turns:
+// planCut keeps target units from cut onward (default target 65) plus one record
+// unit, and the assistant record can merge with one following assistant row.
 const MIN_FOLDED_TURNS = 64
 
-test("fold: crossing 90 real turns folds toward 65 while parallel fan-out does not inflate turns", async () => {
-  const fire = await setup()
+test("fold: configured trigger 90 folds toward 65 on crossing while parallel fan-out does not inflate turns", async () => {
+  const fire = await setup({ trigger: 90 })
   const head = [{ ...user("memory"), id: "__magic_context_v2_m0__" }, user("task")]
   const source = [...head]
   let nextId = 2
@@ -153,7 +153,7 @@ test("fold: text alongside tool calls and adjacent assistant rows count as one t
 })
 
 test("fold: multiple instructions, grouped results, metadata and large output", async () => {
-  const fire = await setup()
+  const fire = await setup({ trigger: 90 })
   const [calls, ...results] = batch(0, 45)
   const first = user("first"),
     second = user("second"),
@@ -204,11 +204,11 @@ test("fold: mixed single and adjacent-assistant runs fold by runs, not raw rows"
   assert.equal(before, 100)
   await fire(rows)
   const count = check(rows)
-  assert.ok(count >= MIN_FOLDED_TURNS && count < 90, `expected runs-based cut in [${MIN_FOLDED_TURNS}, 90), got ${count} from ${before}`)
+  assert.ok(count >= MIN_FOLDED_TURNS && count < 95, `expected runs-based cut in [${MIN_FOLDED_TURNS}, 95), got ${count} from ${before}`)
 })
 
 test("fold: summary keeps array text excerpts from normal and adjacent zero-unit groups", async () => {
-  const fire = await setup()
+  const fire = await setup({ trigger: 90 })
   const rows = []
   // Each block has 1 user row and 2 adjacent assistant rows: 1 turn per block (25 turns).
   // The second assistant row of each block forms a units=0 group.
@@ -219,6 +219,7 @@ test("fold: summary keeps array text excerpts from normal and adjacent zero-unit
   rows.push(...turns(0, 70, 1))
   assert.equal(rows.length, 25 * 3 + 70 * 2)
   const usersBefore = rows.filter((r) => r.role === "user")
+  assert.equal(check(rows), 94)
   await fire(rows)
   assert.ok(check(rows) >= MIN_FOLDED_TURNS && check(rows) < 90, `expected folded turns in [${MIN_FOLDED_TURNS}, 90), got ${check(rows)}`)
   assert.deepEqual(
@@ -256,7 +257,7 @@ test("fold: long plain conversation preserves the latest reply and every user ro
     users,
   )
   const count = check(rows)
-  assert.ok(count >= MIN_FOLDED_TURNS && count < 90, `expected folded turns in [${MIN_FOLDED_TURNS}, 90), got ${count}`)
+  assert.ok(count >= MIN_FOLDED_TURNS && count < 95, `expected folded turns in [${MIN_FOLDED_TURNS}, 95), got ${count}`)
   assert.equal(rows.at(-1).role, "assistant")
   assert.match(rows.at(-1).content[0].text, /reply 104/)
 })
@@ -284,7 +285,7 @@ test("fold: no changes to other providers, other models or unidentified routes",
 })
 
 test("fold: bare function_call rows count and end assistant runs at exact 89 vs 90 boundary", async () => {
-  const fire = await setup()
+  const fire = await setup({ trigger: 90 })
   const fc = (id) => ({ type: "function_call", id, name: "read", arguments: "{}" })
 
   // 89 bare function_call rows: 89 turns, below trigger, draft untouched.
@@ -343,11 +344,11 @@ test("fold: refuses malformed tool pairing at high turn counts without touching 
     ]),
     [assistant(call("same"), call("same")), batch(1, 1)[1], ...turns(2000, 49), ...turns(3000, 45)],
     [assistant(call("")), ...turns(0, 45), ...turns(1000, 50)],
-    [user(), ...missing, ...turns(1000, 50)],
+    [user(), ...missing, user("boundary"), ...turns(1000, 50)],
     [user(), ...duplicate, ...turns(1000, 50)],
   ]) {
     const snapshot = structuredClone(rows)
-    assert.ok(relayTurns(rows) >= 90)
+    assert.ok(relayTurns(rows) >= 95)
     await assert.rejects(fire(rows), /turn-cap/)
     assert.deepEqual(rows, snapshot)
   }
@@ -365,7 +366,7 @@ test("fold: extending a folded draft keeps earlier evidence without nested recor
 })
 
 test("fold: string replies and empty assistant messages count; keep the latest group", async () => {
-  const fire = await setup()
+  const fire = await setup({ trigger: 90 })
   const rows = [
     { role: "assistant", content: "original" },
     assistant(),
@@ -382,6 +383,129 @@ test("fold: string replies and empty assistant messages count; keep the latest g
   assert.ok(check(rows) < 90)
   assert.match(JSON.stringify(rows), /original/)
   assert.deepEqual(rows.at(-1), assistant(text("last-reply")))
+})
+
+const userTurns = (n) => Array.from({ length: n }, (_, i) => [user(`u${i}`), assistant(text(`r${i}`))]).flat()
+
+test("fold: default trigger is 95 when trigger option is omitted (94 unchanged, 95 folds)", async () => {
+  const fire = await setup()
+  for (const fanout of [1, 4]) {
+    const under = userTurns(94)
+    const underSnap = structuredClone(under)
+    await fire(under)
+    assert.deepEqual(under, underSnap)
+
+    const fan = [user("task"), ...turns(0, 94, fanout)]
+    const fanSnap = structuredClone(fan)
+    await fire(fan)
+    assert.deepEqual(fan, fanSnap)
+  }
+
+  const at = userTurns(95)
+  await fire(at)
+  assert.ok(check(at) >= MIN_FOLDED_TURNS && check(at) < 95, `expected 95 default-trigger turns folded into [64, 95), got ${check(at)}`)
+  assert.ok(check(at) < 95)
+
+  const heavy = [user("task"), ...turns(0, 95, 4)]
+  await fire(heavy)
+  const heavyCount = check(heavy)
+  assert.ok(heavyCount >= MIN_FOLDED_TURNS && heavyCount < 95, `expected heavy 95 turns folded into [64, 95), got ${heavyCount}`)
+})
+
+test("fold: explicit trigger and hardCap options change the fold point", async () => {
+  for (const trigger of [90, 92]) {
+    const fire = await setup({ trigger, hardCap: 100 })
+    const under = userTurns(trigger - 1)
+    const underSnap = structuredClone(under)
+    await fire(under)
+    assert.deepEqual(under, underSnap, `trigger ${trigger}: ${trigger - 1} turns must not fold`)
+
+    const at = userTurns(trigger)
+    await fire(at)
+    const c = check(at)
+    assert.ok(c >= 1 && c < trigger, `trigger ${trigger}: expected ${trigger} turns folded below ${trigger}, got ${c}`)
+  }
+
+  // A relay with a 120-turn cap: trigger 100 is above Xingchi's 100, must be allowed and honored.
+  const bigFire = await setup({ trigger: 100, hardCap: 120 })
+  const underBig = userTurns(99)
+  const underBigSnap = structuredClone(underBig)
+  await bigFire(underBig)
+  assert.deepEqual(underBig, underBigSnap)
+  const atBig = userTurns(100)
+  await bigFire(atBig)
+  assert.ok(check(atBig) < 100, `expected trigger=100 hardCap=120 to fold 100 turns, got ${check(atBig)}`)
+})
+
+test("fold: trigger and hardCap supplied via ctx.options are honored", async () => {
+  let fire
+  await registerTurnCap({
+    options: { guard: "fold", trigger: 92, hardCap: 100, providerIDs: [model.providerID], modelIDs: [model.id] },
+    session: {
+      async hook(name, callback) {
+        fire = callback
+        return { async dispose() {} }
+      },
+    },
+  })
+  const under = userTurns(91)
+  const snap = structuredClone(under)
+  await fire({ sessionID: "s", messages: under, model })
+  assert.deepEqual(under, snap)
+  const at = userTurns(92)
+  await fire({ sessionID: "s", messages: at, model })
+  assert.ok(check(at) < 92)
+})
+
+test("fold: invalid trigger or hardCap values fail closed at registration", async () => {
+  const invalid = [
+    { trigger: 100 }, // equals default hardCap 100
+    { trigger: 95, hardCap: 95 }, // equals hardCap
+    { trigger: 96, hardCap: 90 }, // exceeds hardCap
+    { trigger: 9 }, // below minimum 10
+    { trigger: 0 },
+    { trigger: -1 },
+    { trigger: 94.5 }, // non-integer
+    { trigger: "95" }, // string
+    { trigger: true },
+    { trigger: null },
+    { hardCap: 11 }, // below minimum 12
+    { hardCap: 100.5 }, // non-integer hardCap
+    { hardCap: "100" }, // string hardCap
+    { hardCap: null },
+  ]
+  for (const opts of invalid) {
+    await assert.rejects(setup(opts), /turn-cap/, `expected registration rejection for ${JSON.stringify(opts)}`)
+  }
+  // Disabled plugin skips option validation just like it skips allowlist checks.
+  await (await registerTurnCap(
+    { session: { async hook() { throw new Error("should not register") } } },
+    { ...options, enabled: false, trigger: "bad" },
+  )).dispose()
+})
+
+test("fold: derived target scales for smaller relays and stays below trigger", async () => {
+  // trigger=46 -> derived target = min(65, floor(0.75*46)) = 34 (< trigger).
+  const smallFire = await setup({ trigger: 46, hardCap: 50 })
+  const under = userTurns(45)
+  const underSnap = structuredClone(under)
+  await smallFire(under)
+  assert.deepEqual(under, underSnap)
+
+  const at = userTurns(46)
+  await smallFire(at)
+  const c = check(at)
+  const expectedTarget = Math.min(65, Math.floor(0.75 * 46))
+  assert.equal(expectedTarget, 34)
+  assert.ok(c <= expectedTarget && c >= expectedTarget - 1 && c < 46, `expected derived target ~${expectedTarget}, got ${c}`)
+
+  // Boundary of the 0.75 ratio: trigger=86 -> floor(64.5)=64; trigger=87 -> min(65,65)=65.
+  const b86 = userTurns(86)
+  await (await setup({ trigger: 86, hardCap: 100 }))(b86)
+  assert.ok(check(b86) >= 63 && check(b86) <= 64 && check(b86) < 86, `trigger 86 derived target expected ~64, got ${check(b86)}`)
+  const b87 = userTurns(87)
+  await (await setup({ trigger: 87, hardCap: 100 }))(b87)
+  assert.ok(check(b87) >= 64 && check(b87) <= 65 && check(b87) < 87, `trigger 87 derived target expected ~65, got ${check(b87)}`)
 })
 
 test("fold: ctx.options, registration disposal and disable switch", async () => {
