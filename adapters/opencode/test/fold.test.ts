@@ -79,9 +79,11 @@ function check(rows) {
   return relayTurns(rows)
 }
 
-// Non-throwing fold leaves between MIN_FOLDED_TURNS (64) and trigger - 1 turns:
-// planCut keeps target units from cut onward (default target 65) plus one record
-// unit, and the assistant record can merge with one following assistant row.
+// For tests below where derived target is 65 (triggers 90 and 95 where MIN_FOLDED_TURNS
+// is used), non-throwing fold leaves between target - 1 (64) and trigger - 1 turns:
+// planCut's budget INCLUDING one record unit stays <= target, and the assistant
+// record can merge with at most one following assistant row. Smaller derived targets
+// shift that lower bound down equally (for example 33 when target is 34).
 const MIN_FOLDED_TURNS = 64
 
 test("fold: configured trigger 90 folds toward 65 on crossing while parallel fan-out does not inflate turns", async () => {
@@ -248,6 +250,15 @@ test("fold: summary keeps all folded array text excerpts in order from normal an
   const expectedReplies = []
   for (let i = 0; i < 25; i++) expectedReplies.push(`first-evidence-${i}`, `adjacent-evidence-${i}`)
   assert.deepEqual(replies, expectedReplies)
+
+  // Tool-result excerpts must also be complete and ordered: tool groups after the
+  // first one are consecutive single-unit groups, so their outputs must form an
+  // unbroken run starting at evidence-id0 regardless of exact cut position.
+  const tools = records.filter((o) => typeof o.tool === "string")
+  assert.ok(tools.length >= 50, `expected at least 50 folded tool excerpts, got ${tools.length}`)
+  for (let j = 0; j < tools.length; j++) {
+    assert.deepEqual(tools[j], { tool: "read", error: false, output: `evidence-id${j}` }, `tool excerpt mismatch at index ${j}`)
+  }
 })
 
 test("fold: long plain conversation preserves the latest reply and every user row", async () => {
@@ -406,8 +417,7 @@ test("fold: default trigger is 95 when trigger option is omitted (94 unchanged, 
 
   const at = userTurns(95)
   await fire(at)
-  assert.ok(check(at) >= MIN_FOLDED_TURNS && check(at) < 95, `expected 95 default-trigger turns folded into [64, 95), got ${check(at)}`)
-  assert.ok(check(at) < 95)
+  assert.equal(check(at), 65)
 
   const heavy = [user("task"), ...turns(0, 95, 4)]
   await fire(heavy)
@@ -425,8 +435,7 @@ test("fold: explicit trigger and hardCap options change the fold point", async (
 
     const at = userTurns(trigger)
     await fire(at)
-    const c = check(at)
-    assert.ok(c >= 1 && c < trigger, `trigger ${trigger}: expected ${trigger} turns folded below ${trigger}, got ${c}`)
+    assert.equal(check(at), 65, `trigger ${trigger}: derived target must cap at exact 65`)
   }
 
   // A relay with a 120-turn cap: trigger 100 is above Xingchi's 100, must be allowed and honored.
@@ -437,7 +446,7 @@ test("fold: explicit trigger and hardCap options change the fold point", async (
   assert.deepEqual(underBig, underBigSnap)
   const atBig = userTurns(100)
   await bigFire(atBig)
-  assert.ok(check(atBig) < 100, `expected trigger=100 hardCap=120 to fold 100 turns, got ${check(atBig)}`)
+  assert.equal(check(atBig), 65, `trigger 100 must still cap derived target at exact 65`)
 })
 
 test("fold: trigger and hardCap supplied via ctx.options are honored", async () => {
@@ -485,6 +494,19 @@ test("fold: invalid trigger or hardCap values fail closed at registration", asyn
     { session: { async hook() { throw new Error("should not register") } } },
     { ...options, enabled: false, trigger: "bad" },
   )).dispose()
+})
+
+test("fold: exact minimum trigger/hardCap boundaries and default hardCap 100 are accepted", async () => {
+  // trigger=10, hardCap=12 must be accepted (kills trigger<11 and hardCap<13 mutations).
+  const minFire = await setup({ trigger: 10, hardCap: 12 })
+  const minAt = userTurns(10)
+  await minFire(minAt)
+  // Derived target = floor(0.75 * 10) = 7; user-separated turns fold to exact target 7.
+  assert.equal(check(minAt), 7)
+
+  // Default hardCap is exact 100 when hardCap omitted: trigger 99 accepted, trigger 100 rejected.
+  await setup({ trigger: 99 })
+  await assert.rejects(setup({ trigger: 100 }), /turn-cap/)
 })
 
 test("fold: derived target scales for smaller relays and stays below trigger", async () => {

@@ -140,7 +140,7 @@ function record(rows: unknown[], folded: Group[]) {
   return row
 }
 
-export interface FoldLimits {
+interface FoldLimits {
   readonly trigger: number
   readonly hardCap: number
 }
@@ -180,7 +180,10 @@ export function foldReplay(rows: unknown[], limits: FoldLimits): void {
   }
   draft.push(record(rows, folded))
   while (cursor < rows.length) draft.push(rows[cursor++])
-  // Intentional fail-closed guards: refuse if a future cut change leaves an over-cap draft.
+  // Intentional fail-closed guards (L6-4 retained defense): refuse before mutating rows
+  // if a future cut change leaves an over-cap draft. draftTurns >= trigger is the
+  // convergence guard; draftTurns >= hardCap is implied by it under validated plugin
+  // configs (trigger < hardCap) and only guards direct foldReplay callers.
   const draftTurns = replayTurnCount(draft)
   if (draftTurns >= trigger || draftTurns >= hardCap) refuse()
   rows.length = 0
