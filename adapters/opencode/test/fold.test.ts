@@ -79,9 +79,9 @@ function check(rows) {
   return relayTurns(rows)
 }
 
-// Fold keeps at least TARGET units in the uncut tail (TARGET = 65); the inserted
-// assistant summary can share one relay turn with the next assistant row, so a
-// non-throwing fold never leaves fewer than TARGET - 1 = 64 turns (and never >= 90).
+// Non-throwing fold leaves between TARGET - 1 (64) and TRIGGER - 1 (89) turns:
+// planCut keeps 64 units for uncut groups from cut onward plus one record unit,
+// and the assistant record can merge with at most one following assistant row.
 const MIN_FOLDED_TURNS = 64
 
 test("fold: crossing 90 real turns folds toward 65 while parallel fan-out does not inflate turns", async () => {
@@ -215,7 +215,8 @@ test("fold: summary keeps array text excerpts from normal and adjacent zero-unit
   for (let i = 0; i < 25; i++) {
     rows.push(user(`u${i}`), assistant(text(`first-evidence-${i}`)), assistant(text(`adjacent-evidence-${i}`)))
   }
-  rows.push(...turns(0, 70, 1)) // 70 more single turns -> hardcoded 95 turns total.
+  // 70 tool turns, first one merges with block 24 second assistant: 25 + 69 = 94 turns total.
+  rows.push(...turns(0, 70, 1))
   assert.equal(rows.length, 25 * 3 + 70 * 2)
   const usersBefore = rows.filter((r) => r.role === "user")
   await fire(rows)
