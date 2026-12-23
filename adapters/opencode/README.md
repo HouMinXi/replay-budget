@@ -73,11 +73,11 @@ relay turn with the next assistant row) or leave up to `trigger - 1` turns after
 the reconstructed crossing. When folding is necessary, unmatched calls or
 results, unsupported bare function calls, or a folded draft that fails to drop
 below `trigger` stop the request locally (with a further `hardCap` fail-closed guard
-for direct `foldReplay` callers). `trigger` and `hardCap` must match the relay's
-measured replay cap: if `hardCap` is set above the relay's real limit, validation
-still passes (it only checks `trigger < hardCap`), so drafts between the real cap and
-`trigger` go out unfolded and are rejected by the relay. Summarize older history or
-switch models.
+for direct `foldReplay` callers). Set `trigger` below the relay's measured replay
+cap: folding starts at `trigger`, so a trigger above the real cap lets drafts between
+the two limits go out unfolded and the relay rejects them. Set `hardCap` to the
+relay's measured ceiling and above `trigger`; validation checks only their numeric
+relationship, not the relay's actual limit. Summarize older history or switch models.
 
 User and system rows stay in order. The newest assistant group stays intact.
 One assistant text record at the last folded position contains earlier reply
@@ -136,7 +136,7 @@ a route is policed when it matches every configured list.
 
 - `enabled` defaults to `true`. Set `false` to register nothing.
 - `trigger` defaults to 95. In legacy modes this is the native-compaction reply count; with `guard: "fold"` it is the assistant-turn count that starts folding. In fold mode it must be an integer with `10 <= trigger < hardCap`.
-- `hardCap` defaults to 100. In legacy modes it is the trimming reply cap (`trigger` minimum); with `guard: "fold"` it is the configured relay hard ceiling (`>= 12`, must exceed `trigger`). It must not exceed the relay's measured cap or protection will not trigger before upstream rejection. Invalid numeric settings in fold mode throw at registration instead of falling back.
+- `hardCap` defaults to 100. In legacy modes it is the trimming reply cap (`trigger` minimum); with `guard: "fold"` it is the configured relay ceiling (`>= 12`, must exceed `trigger`). Set it to the relay's measured cap; validation checks only `trigger < hardCap`, so it cannot discover or compensate for an incorrect relay-cap setting. Keep `trigger` below the measured cap so folding starts before upstream rejection. Invalid numeric settings in fold mode throw at registration instead of falling back.
 - `cooldownMs` defaults to 30000 milliseconds between requests per session. Zero disables the cooldown.
 - `guard` defaults to `"trim"`. `"off"` disables trimming only. `"fold"` replaces both trimming and native compaction requests.
 - `providerIDs` and `modelIDs` default to empty lists.

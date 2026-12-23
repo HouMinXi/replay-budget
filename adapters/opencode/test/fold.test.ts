@@ -497,16 +497,16 @@ test("fold: invalid trigger or hardCap values fail closed at registration", asyn
 })
 
 test("fold: exact minimum trigger/hardCap boundaries and default hardCap 100 are accepted", async () => {
-  // trigger=10, hardCap=12 must be accepted (kills trigger<11 and hardCap<13 mutations).
+  // The exact minimums are valid configuration boundaries.
   const minFire = await setup({ trigger: 10, hardCap: 12 })
   const minAt = userTurns(10)
   await minFire(minAt)
   // Derived target = floor(0.75 * 10) = 7; user-separated turns fold to exact target 7.
   assert.equal(check(minAt), 7)
 
-  // Default hardCap is exact 100 when hardCap omitted: trigger 99 accepted, trigger 100 rejected.
+  // The default hardCap accepts trigger 99; the existing invalid-options case
+  // separately rejects trigger 100, pinning the default at exactly 100.
   await setup({ trigger: 99 })
-  await assert.rejects(setup({ trigger: 100 }), /turn-cap/)
 })
 
 test("fold: derived target scales for smaller relays and stays below trigger", async () => {
