@@ -1,13 +1,16 @@
 # OpenCode turn-cap adapter
 
 An OpenCode V2 server plugin that keeps a long session under a relay's
-**replayed-reply cap** (for example Xingchi's 100 assistant replies). OpenCode's
-built-in auto-compaction triggers on tokens. A long run of parallel tool calls
-can hit a reply limit long before it fills the context window. This plugin
-estimates replay costs; it cannot see or reset server-side session counters.
+**replayed-history cap** (for example Xingchi's 100-turn cap). OpenCode's
+built-in auto-compaction triggers on tokens. A long run of assistant turns can
+hit a turn or reply cap long before it fills the context window. This plugin
+estimates replay costs on the outgoing draft only; it cannot see or reset
+server-side session counters.
 
-It reuses the counting rule from `replay_budget` (`src/replay_budget`), ported
-to TypeScript for OpenCode's message shape.
+Fold mode (`guard: "fold"`) counts assistant turn runs as measured on Xingchi
+(see below). Legacy `trim` mode reuses the reply-counting rule from
+`replay_budget` (`src/replay_budget`), ported to TypeScript for OpenCode's
+message shape.
 
 ## Counting rule
 
@@ -57,13 +60,17 @@ maximal run of consecutive assistant rows (verified on Xingchi on 2026-12-23:
 99 turns pass and 100 turns are refused; reducing outbound turns on an already
 rejected session makes the next request succeed on that replay-count cap).
 As each assistant group enters the replay, a count of 90 turns or more folds
-the oldest groups toward 65, including one record for the fold.
+the oldest groups toward 65 and writes one assistant record for the fold.
 The plugin reconstructs these boundaries from each draft without saving a
-session cursor. The count then grows again until the next crossing.
+session cursor: turns after the cut stay unfolded and the count grows again
+until the next crossing.
 
-A large newest group can leave 66 to 89 turns. When folding is necessary,
-unmatched calls or results, unsupported bare function calls or a final count
-of 90 or more turns stop the request locally. Summarize older history or switch models.
+Depending on where the cut lands, a folded draft can fall slightly below 65
+(for example 64 when the assistant record shares a relay turn with the next
+assistant row) or leave up to 89 turns after the reconstructed crossing.
+When folding is necessary, unmatched calls or results, unsupported bare
+function calls or a final count of 90 or more turns stop the request locally.
+Summarize older history or switch models.
 
 User and system rows stay in order. The newest assistant group stays intact.
 One assistant text record at the last folded position contains earlier reply

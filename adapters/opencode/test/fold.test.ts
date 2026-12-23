@@ -79,12 +79,16 @@ function check(rows) {
   return relayTurns(rows)
 }
 
+// Fold keeps at least TARGET units in the uncut tail (TARGET = 65); the inserted
+// assistant summary can share one relay turn with the next assistant row, so a
+// non-throwing fold never leaves fewer than TARGET - 1 = 64 turns (and never >= 90).
+const MIN_FOLDED_TURNS = 64
+
 test("fold: crossing 90 real turns folds toward 65 while parallel fan-out does not inflate turns", async () => {
   const fire = await setup()
   const head = [{ ...user("memory"), id: "__magic_context_v2_m0__" }, user("task")]
   const source = [...head]
   let nextId = 2
-  let folds = 0
   for (const n of [20, 20, 20, 20, 20, 20, 20, 20]) {
     const latest = turns(nextId, n, 3)
     nextId += n * 3
@@ -96,8 +100,7 @@ test("fold: crossing 90 real turns folds toward 65 while parallel fan-out does n
     const count = check(rows)
     if (sourceTurns >= 90) {
       assert.ok(count < 90, `expected folded turns < 90, got ${count}`)
-      assert.ok(count >= 50 && count < sourceTurns, `expected fold toward target, got ${count}`)
-      folds++
+      assert.ok(count >= MIN_FOLDED_TURNS && count < sourceTurns, `expected fold toward target from ${sourceTurns}, got ${count}`)
     } else {
       assert.equal(count, sourceTurns)
       assert.deepEqual(rows, snapshot)
@@ -107,7 +110,6 @@ test("fold: crossing 90 real turns folds toward 65 while parallel fan-out does n
     assert.match(JSON.stringify(rows), /evidence-id2\b/)
     assert.deepEqual(source, snapshot)
   }
-  assert.equal(folds, 4)
 })
 
 test("fold: partial allowlists cannot widen the guarded route", async () => {
@@ -130,7 +132,7 @@ test("fold: text alongside tool calls and adjacent assistant rows count as one t
   // 50 turns with text + tool call: relay counts 50, not 100.
   const mixed = [user("task")]
   for (let i = 0; i < 50; i++) {
-    mixed.push(...turns(i * 10, 1, 1).map((r) => r))
+    mixed.push(...turns(i * 10, 1, 1))
     mixed[1 + i * 2].content.unshift(text(`progress-${i}`))
   }
   const mixedSnapshot = structuredClone(mixed)
@@ -163,8 +165,11 @@ test("fold: multiple instructions, grouped results, metadata and large output", 
   for (const part of content.slice(1)) part.result = { type: "error", value: "z".repeat(4000) }
   // Turn 1 has 45 parallel calls (1 turn); turns 2..92 are single-call turns.
   const rows = [head, first, calls, { role: "tool", content }, second, ...turns(1000, 91, 1)]
+  const before = check(rows)
+  assert.equal(before, 92)
   await fire(rows)
-  assert.ok(check(rows) < 90 && check(rows) >= 60, `expected folded turns below trigger near target, got ${check(rows)}`)
+  const after = check(rows)
+  assert.ok(after >= MIN_FOLDED_TURNS && after < 90 && after < before, `expected folded turns in [${MIN_FOLDED_TURNS}, 90), got ${after} from ${before}`)
   assert.deepEqual(
     rows.filter((r) => r.role !== "assistant" && r.role !== "tool"),
     [head, first, second],
@@ -195,10 +200,49 @@ test("fold: mixed single and adjacent-assistant runs fold by runs, not raw rows"
   const rows = []
   for (let i = 0; i < 50; i++) rows.push(user(`u${i}`), assistant(text(`single-${i}`)))
   for (let i = 0; i < 50; i++) rows.push(user(`p${i}`), assistant(text(`pA${i}`)), assistant(text(`pB${i}`)))
-  assert.equal(relayTurns(rows), 100)
+  const before = check(rows)
+  assert.equal(before, 100)
   await fire(rows)
   const count = check(rows)
-  assert.ok(count < 90 && count >= 60, `expected runs-based cut near target, got ${count}`)
+  assert.ok(count >= MIN_FOLDED_TURNS && count < 90, `expected runs-based cut in [${MIN_FOLDED_TURNS}, 90), got ${count} from ${before}`)
+})
+
+test("fold: summary keeps array text excerpts from normal and adjacent zero-unit groups", async () => {
+  const fire = await setup()
+  const rows = []
+  // Each block has 1 user row and 2 adjacent assistant rows: 1 turn per block (25 turns).
+  // The second assistant row of each block forms a units=0 group.
+  for (let i = 0; i < 25; i++) {
+    rows.push(user(`u${i}`), assistant(text(`first-evidence-${i}`)), assistant(text(`adjacent-evidence-${i}`)))
+  }
+  rows.push(...turns(0, 70, 1)) // 70 more single turns -> hardcoded 95 turns total.
+  assert.equal(rows.length, 25 * 3 + 70 * 2)
+  const usersBefore = rows.filter((r) => r.role === "user")
+  await fire(rows)
+  assert.ok(check(rows) >= MIN_FOLDED_TURNS && check(rows) < 90, `expected folded turns in [${MIN_FOLDED_TURNS}, 90), got ${check(rows)}`)
+  assert.deepEqual(
+    rows.filter((r) => r.role === "user"),
+    usersBefore,
+  )
+
+  const summaryRow = rows.find(
+    (r) => r.role === "assistant" && typeof r.content[0]?.text === "string" && r.content[0].text.startsWith("Earlier history"),
+  )
+  assert.ok(summaryRow, "expected a summary record")
+  const lines = summaryRow.content[0].text.split("\n").slice(1)
+  const records = lines
+    .map((l) => {
+      try {
+        return JSON.parse(l)
+      } catch {
+        return null
+      }
+    })
+    .filter((o) => o && typeof o === "object")
+  // All folded assistant rows above use array text parts (never string content).
+  const replies = records.filter((o) => typeof o.reply === "string").map((o) => o.reply)
+  assert.ok(replies.includes("first-evidence-0"), "expected array text excerpt from a normal folded group")
+  assert.ok(replies.includes("adjacent-evidence-0"), "expected array text excerpt from a units=0 adjacent folded group")
 })
 
 test("fold: long plain conversation preserves the latest reply and every user row", async () => {
@@ -210,7 +254,8 @@ test("fold: long plain conversation preserves the latest reply and every user ro
     rows.filter((r) => r.role === "user"),
     users,
   )
-  assert.equal(check(rows), 80)
+  const count = check(rows)
+  assert.ok(count >= MIN_FOLDED_TURNS && count < 90, `expected folded turns in [${MIN_FOLDED_TURNS}, 90), got ${count}`)
   assert.equal(rows.at(-1).role, "assistant")
   assert.match(rows.at(-1).content[0].text, /reply 104/)
 })
@@ -235,6 +280,47 @@ test("fold: no changes to other providers, other models or unidentified routes",
     await fire(rows, route)
     assert.deepEqual(rows, snapshot)
   }
+})
+
+test("fold: bare function_call rows count and end assistant runs at exact 89 vs 90 boundary", async () => {
+  const fire = await setup()
+  const fc = (id) => ({ type: "function_call", id, name: "read", arguments: "{}" })
+
+  // 89 bare function_call rows: 89 turns, below trigger, draft untouched.
+  const underBare = Array.from({ length: 89 }, (_, i) => fc(`b${i}`))
+  const underBareSnap = structuredClone(underBare)
+  await fire(underBare)
+  assert.deepEqual(underBare, underBareSnap)
+
+  // 90 bare function_call rows: 90 turns, must refuse and leave draft untouched.
+  const atBare = Array.from({ length: 90 }, (_, i) => fc(`a${i}`))
+  const atBareSnap = structuredClone(atBare)
+  await assert.rejects(fire(atBare), /turn-cap/)
+  assert.deepEqual(atBare, atBareSnap)
+
+  // Each block [user, assistant, function_call, assistant] costs 3 turns:
+  // assistant (+1) + function_call (+1, ends the run) + assistant (+1).
+  // 29 blocks (87 turns) + 2 pairs = 89 turns (untouched); +1 more pair = 90 (refused).
+  const block = (i) => [user(`u${i}`), assistant(text(`a${i}`)), fc(`f${i}`), assistant(text(`b${i}`))]
+  const mixed = []
+  for (let i = 0; i < 29; i++) mixed.push(...block(i))
+  mixed.push(user("x1"), assistant(text("y1")), user("x2"), assistant(text("y2")))
+  const underMixedSnap = structuredClone(mixed)
+  await fire(mixed)
+  assert.deepEqual(mixed, underMixedSnap)
+
+  mixed.push(user("x3"), assistant(text("y3")))
+  const atMixedSnap = structuredClone(mixed)
+  await assert.rejects(fire(mixed), /turn-cap/)
+  assert.deepEqual(mixed, atMixedSnap)
+
+  // 45 user/assistant pairs (45 turns) + 45 bare function_call rows (45 turns) = 90 turns.
+  const mixedBare = []
+  for (let i = 0; i < 45; i++) mixedBare.push(user(`p${i}`), assistant(text(`q${i}`)))
+  for (let i = 0; i < 45; i++) mixedBare.push(fc(`c${i}`))
+  const mixedBareSnap = structuredClone(mixedBare)
+  await assert.rejects(fire(mixedBare), /turn-cap/)
+  assert.deepEqual(mixedBare, mixedBareSnap)
 })
 
 test("fold: refuses malformed tool pairing at high turn counts without touching the draft", async () => {

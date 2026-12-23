@@ -17,7 +17,7 @@ const NOTICE =
  * rows end it. Bare `function_call` rows are refused before folding and counted
  * conservatively for the early budget check.
  */
-export function replayTurnCount(rows: readonly unknown[]): number {
+function replayTurnCount(rows: readonly unknown[]): number {
   let total = 0
   let prevAssistant = false
   for (const row of rows) {
@@ -32,10 +32,6 @@ export function replayTurnCount(rows: readonly unknown[]): number {
     }
   }
   return total
-}
-
-function count(rows: readonly unknown[]): number {
-  return replayTurnCount(rows)
 }
 
 function refuse(): never {
@@ -161,7 +157,7 @@ function planCut(groups: Group[]) {
 
 /** Replace old groups in the outgoing draft only after all checks pass. */
 export function foldReplay(rows: unknown[]): void {
-  if (count(rows) < TRIGGER) return
+  if (replayTurnCount(rows) < TRIGGER) return
   const groups = groupsOf(rows)
   const folded = groups.slice(0, planCut(groups))
   const draft: unknown[] = []
@@ -172,7 +168,8 @@ export function foldReplay(rows: unknown[]): void {
   }
   draft.push(record(rows, folded))
   while (cursor < rows.length) draft.push(rows[cursor++])
-  if (count(draft) >= TRIGGER) refuse()
+  // Intentional fail-closed guard: refuse if any future cut change leaves an over-cap draft.
+  if (replayTurnCount(draft) >= TRIGGER) refuse()
   rows.length = 0
   for (const row of draft) rows.push(row)
 }
