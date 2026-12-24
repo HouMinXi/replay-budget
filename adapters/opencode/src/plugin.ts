@@ -1,6 +1,7 @@
 import { isOverBudget, replyCount, trimToBudget } from "./policy.ts"
 import { shouldRequestCompaction, type CompactionRequest } from "./state.ts"
 import { isPoliced, parseOptions, type TurnCapOptions } from "./options.ts"
+import { foldReplay } from "./fold.ts"
 
 export interface TurnCapLogger {
   info?: (...args: unknown[]) => void
@@ -41,7 +42,8 @@ export interface TurnCapContext {
  * Register the turn-cap context hook on an OpenCode plugin context.
  *
  * On every agent-loop model call the hook counts replayed assistant replies.
- * At the trigger it asks OpenCode to compact; at the hard cap it trims the
+ * Fold mode works entirely on the outgoing draft. Otherwise, at the trigger
+ * it asks OpenCode to compact; at the hard cap the trim guard trims the
  * oldest outbound messages so the request still fits, without touching the
  * persisted session history.
  */
@@ -53,6 +55,12 @@ export function registerTurnCap(
   const options: TurnCapOptions = parseOptions(rawOptions ?? ctx.options)
   if (!options.enabled) {
     return Promise.resolve({ dispose: async () => {} })
+  }
+  if (options.guard === "fold") {
+    // Do not swallow a refusal: passing the original draft defeats the guard.
+    return ctx.session.hook("context", async ({ model, messages }) => {
+      if (isPoliced(model, options)) foldReplay(messages, { trigger: options.trigger, hardCap: options.hardCap })
+    })
   }
   if (options.providerIDs.length === 0 && options.modelIDs.length === 0) {
     logger.warn?.("turn-cap: neither providerIDs nor modelIDs is configured; plugin stays idle")

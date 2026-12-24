@@ -22,6 +22,12 @@ waiting for?*
 
 ### 1. Count the way the relay counts
 
+Scope: the fan-out rule below is the reply-counting rule used by `replay_budget`
+and the OpenCode adapter's legacy `trim` mode. The OpenCode adapter's
+`guard: "fold"` mode (`adapters/opencode`) instead counts consecutive assistant
+runs, matching Xingchi's relay as measured on 2026-12-23 (99 turns pass, 100
+are refused; parallel tool calls inside one reply count as one turn).
+
 ```
 assistant row            -> 1 reply
 assistant + N tool_calls -> N replies

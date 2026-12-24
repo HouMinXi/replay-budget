@@ -28,7 +28,7 @@ export interface TrimResult {
   readonly blocked: boolean
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
+export function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null
 }
 
@@ -42,7 +42,7 @@ function toolCallCount(row: MessageLike): number {
   return Math.max(1, calls)
 }
 
-function rowReplyCount(row: unknown): number {
+export function rowReplyCount(row: unknown): number {
   if (!isObject(row)) return 0
   if (row.role === "assistant") return toolCallCount(row)
   if (row.type === "function_call") return 1
