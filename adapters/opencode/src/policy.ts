@@ -6,6 +6,9 @@
  * carry their parallel tool calls as `{ type: "tool-call" }` content parts, and
  * tool results are `role: "tool"`.
  *
+ * This reply metric belongs to `trim`/`compact` modes; `fold` mode counts
+ * relay turn runs via `replayTurnCount` in `fold.ts` instead.
+ *
  * `trimToBudget` is an independent, simpler outbound trim for OpenCode's
  * context hook, not a port of `replay_budget.advance_cut`: it drops a prefix of
  * the outgoing array, has no summary-row concept, and anchors on the newest

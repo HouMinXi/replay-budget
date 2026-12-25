@@ -65,7 +65,13 @@ try {
   assert.match(JSON.stringify(replies[0]), /answer-0/)
   assert.match(JSON.stringify(replies.at(-1)), /answer-89/)
   assert.match(JSON.stringify(received[0].at(-1)), /task-marker/)
-  await assert.rejects(run(true), (e) => e.code === 1 && e.stderr.includes("turn-cap: cannot safely fold"))
+  await assert.rejects(run(true), (e) => {
+    if (e.code !== 1) return false
+    assert.match(e.stderr, /turn-cap: fold refused \(invalid tool pairing or malformed row\)/)
+    assert.doesNotMatch(e.stderr, /switch models/i)
+    assert.doesNotMatch(e.stderr, /Summarize the session/i)
+    return true
+  })
   assert.equal(received.length, 1)
   console.log("OpenCode sent 65 replies and refused the incomplete batch before dispatch")
 } finally {

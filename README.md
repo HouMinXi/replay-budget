@@ -16,7 +16,11 @@ Keep a fallback counter if a missing dependency can disable the local stop.
 ## Install
 
 For OpenCode V2, see the [turn-cap plugin](adapters/opencode/README.md).
-It runs independently of the Python package.
+It runs independently of the Python package. Its counting rules differ by guard
+mode: the Python policy above and OpenCode's legacy `trim` guard count parallel
+tool calls individually, while OpenCode's `fold` guard counts relay turn runs as
+measured on Xingchi on 2026-12-23 (parallel tool calls inside one assistant reply
+stay inside one turn; 99 turns pass and 100 are refused).
 
 ```sh
 pip install -e .          # library only

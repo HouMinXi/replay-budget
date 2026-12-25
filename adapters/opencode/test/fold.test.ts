@@ -1,6 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { registerTurnCap } from "../src/plugin.ts"
+import { foldReplay } from "../src/fold.ts"
 import { assistant, call, text, user } from "./fixtures.ts"
 
 const model = { providerID: "relay", id: "limited" }
@@ -399,7 +400,7 @@ test("fold: string replies and empty assistant messages count; keep the latest g
   assert.deepEqual(rows.at(-1), assistant(text("last-reply")))
 })
 
-const userTurns = (n) => Array.from({ length: n }, (_, i) => [user(`u${i}`), assistant(text(`r${i}`))]).flat()
+const userTurns = (n, prefix = "") => Array.from({ length: n }, (_, i) => [user(`${prefix}u${i}`), assistant(text(`${prefix}r${i}`))]).flat()
 
 test("fold: default trigger is 95 when trigger option is omitted (94 unchanged, 95 folds)", async () => {
   const fire = await setup()
@@ -552,4 +553,60 @@ test("fold: ctx.options, registration disposal and disable switch", async () => 
   await (await registerTurnCap(ctx)).dispose()
   await (await registerTurnCap(ctx, { ...options, enabled: false })).dispose()
   assert.deepEqual([hooks, disposed], [1, 1])
+})
+
+test("fold: structure refusal names pairing/row cause and never advises switching models", async () => {
+  const fire = await setup()
+
+  // Unclosed tool call inside a draft above trigger
+  const missingResult = [...turns(0, 95, 1)].slice(0, -1)
+  const snap1 = structuredClone(missingResult)
+  await assert.rejects(fire(missingResult), (err) => {
+    const msg = String(err?.message ?? err)
+    assert.match(msg, /turn-cap: fold refused \(invalid tool pairing or malformed row\)/)
+    assert.doesNotMatch(msg, /switch models/i)
+    assert.doesNotMatch(msg, /Summarize the session/i)
+    return true
+  })
+  assert.deepEqual(missingResult, snap1)
+
+  // Bare function_call row above trigger is refused as unsupported row shape too
+  const bare = [
+    ...Array.from({ length: 95 }, (_, i) => ({ type: "function_call", id: `f${i}`, name: "read", arguments: "{}" })),
+  ]
+  const snap2 = structuredClone(bare)
+  await assert.rejects(fire(bare), (err) => {
+    const msg = String(err?.message ?? err)
+    assert.match(msg, /turn-cap: fold refused \(invalid tool pairing or malformed row\)/)
+    assert.doesNotMatch(msg, /switch models/i)
+    assert.doesNotMatch(msg, /Summarize the session/i)
+    return true
+  })
+  assert.deepEqual(bare, snap2)
+})
+
+test("fold: unknown non-tool roles are not mislabeled as malformed rows", async () => {
+  const fire = await setup()
+  // groupsOf skips rows that are neither assistant nor tool; refusal cause text says
+  // pairing/malformed row specifically because unknown role values pass through.
+  const custom = [...userTurns(30), { role: "note", content: [{ type: "text", text: "meta" }] }, ...userTurns(60, "tail-")]
+  const snap = structuredClone(custom)
+  await fire(custom)
+  // 30 + 60 = 90 turns (< 95 trigger): untouched; no pairing error thrown for unknown role
+  assert.deepEqual(custom, snap)
+})
+
+test("fold: convergence guard refusal is distinct from pairing refusal and leaves draft untouched", () => {
+  // Direct foldReplay callers can pass limits where hardCap < derived target (bypassing parseOptions).
+  // The convergence guard catches it and must explain convergence, not pairing.
+  const rows = userTurns(40)
+  const snap = structuredClone(rows)
+  assert.throws(() => foldReplay(rows, { trigger: 30, hardCap: 20 }), (err) => {
+    const msg = String(err?.message ?? err)
+    assert.match(msg, /turn-cap: fold refused \(replay turns still over trigger\)/)
+    assert.doesNotMatch(msg, /switch models/i)
+    assert.doesNotMatch(msg, /Summarize the session/i)
+    return true
+  })
+  assert.deepEqual(rows, snap)
 })
