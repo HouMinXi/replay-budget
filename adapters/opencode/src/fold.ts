@@ -15,7 +15,9 @@ const NOTICE =
  * maximal run of consecutive assistant rows. Parallel tool calls in one reply
  * and text alongside tool calls stay inside that turn; user and tool result
  * rows end it. Bare `function_call` rows are refused before folding and counted
- * conservatively for the early budget check.
+ * conservatively for the early budget check. This intentionally differs from
+ * `policy.ts` `replyCount` (used by legacy `trim` mode), which counts parallel
+ * tool calls individually.
  */
 function replayTurnCount(rows: readonly unknown[]): number {
   let total = 0
@@ -34,8 +36,14 @@ function replayTurnCount(rows: readonly unknown[]): number {
   return total
 }
 
-function refuse(): never {
-  throw new Error("turn-cap: cannot safely fold replay. Summarize the session or switch models.")
+const PAIRING_CAUSE = "invalid tool pairing or malformed row"
+const CONVERGENCE_CAUSE = "replay turns still over trigger"
+
+// Errors surface directly in the client. Describe the local failure cause only;
+// never suggest switching models mid-session on pinned routes or running native
+// compaction on a relay whose client gate rejects auxiliary prompts.
+function refuse(cause: string): never {
+  throw new Error(`turn-cap: fold refused (${cause}); request stopped on current route`)
 }
 
 interface Group {
@@ -50,13 +58,13 @@ function groupsOf(rows: unknown[]): Group[] {
   const groups: Group[] = []
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]
-    if (!isObject(row) || row.role === "tool" || row.type === "function_call") refuse()
+    if (!isObject(row) || row.role === "tool" || row.type === "function_call") refuse(PAIRING_CAUSE)
     if (row.role !== "assistant") continue
     const pending = new Set<string>()
     if (Array.isArray(row.content)) {
       for (const part of row.content) {
         if (part?.type !== "tool-call") continue
-        if (!part.id || typeof part.id !== "string" || pending.has(part.id)) refuse()
+        if (!part.id || typeof part.id !== "string" || pending.has(part.id)) refuse(PAIRING_CAUSE)
         pending.add(part.id)
       }
     }
@@ -64,13 +72,13 @@ function groupsOf(rows: unknown[]): Group[] {
     while (i + 1 < rows.length) {
       const next = rows[i + 1]
       if (!isObject(next) || next.role !== "tool") break
-      if (!Array.isArray(next.content) || !next.content.length) refuse()
+      if (!Array.isArray(next.content) || !next.content.length) refuse(PAIRING_CAUSE)
       for (const part of next.content) {
-        if (part?.type !== "tool-result" || !pending.delete(part.id)) refuse()
+        if (part?.type !== "tool-result" || !pending.delete(part.id)) refuse(PAIRING_CAUSE)
       }
       i++
     }
-    if (pending.size) refuse()
+    if (pending.size) refuse(PAIRING_CAUSE)
     const prev = start > 0 ? rows[start - 1] : undefined
     // Adjacent assistant rows share one relay turn with the preceding group.
     const units = isObject(prev) && prev.role === "assistant" ? 0 : 1
@@ -161,7 +169,7 @@ function planCut(groups: Group[], trigger: number, target: number) {
     if (cut === 0) units++ // the record itself
     while (units > target && cut < index) units -= groups[cut++].units
   }
-  if (!cut || units >= trigger) refuse()
+  if (!cut || units >= trigger) refuse(CONVERGENCE_CAUSE)
   return cut
 }
 
@@ -185,7 +193,7 @@ export function foldReplay(rows: unknown[], limits: FoldLimits): void {
   // draftTurns >= hardCap is implied by it under validated plugin configs
   // (trigger < hardCap) and only guards direct foldReplay callers.
   const draftTurns = replayTurnCount(draft)
-  if (draftTurns >= trigger || draftTurns >= hardCap) refuse()
+  if (draftTurns >= trigger || draftTurns >= hardCap) refuse(CONVERGENCE_CAUSE)
   rows.length = 0
   for (const row of draft) rows.push(row)
 }

@@ -77,7 +77,11 @@ for direct `foldReplay` callers). Set `trigger` below the relay's measured repla
 cap: folding starts at `trigger`, so a trigger above the real cap lets drafts between
 the two limits go out unfolded and the relay rejects them. Set `hardCap` to the
 relay's measured ceiling and above `trigger`; validation checks only their numeric
-relationship, not the relay's actual limit. Summarize older history or switch models.
+relationship, not the relay's actual limit. Refusals stop the request locally on
+the current route with the specific cause (`invalid tool pairing or malformed
+row` or `replay turns still over trigger`) and leave stored history untouched.
+They deliberately do not suggest switching models mid-session on pinned routes
+or running native compaction against a relay client gate.
 
 User and system rows stay in order. The newest assistant group stays intact.
 One assistant text record at the last folded position contains earlier reply
