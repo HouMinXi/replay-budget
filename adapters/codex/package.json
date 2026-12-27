@@ -1,0 +1,13 @@
+{
+  "name": "codex-turn-fold-proxy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Loopback-only Responses API proxy that folds replayed turns below a relay's turn cap without rotating sessions",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
