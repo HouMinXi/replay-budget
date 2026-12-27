@@ -2,6 +2,7 @@ import { isOverBudget, replyCount, trimToBudget } from "./policy.ts"
 import { shouldRequestCompaction, type CompactionRequest } from "./state.ts"
 import { isPoliced, parseOptions, type TurnCapOptions } from "./options.ts"
 import { foldReplay } from "./fold.ts"
+import { registerHttpFallback, createTurnFallback } from "./http-fallback.ts"
 
 export interface TurnCapLogger {
   info?: (...args: unknown[]) => void
@@ -12,6 +13,23 @@ export interface TurnCapEvent {
   readonly sessionID: string
   readonly model?: { providerID?: string; id?: string }
   readonly messages: unknown[]
+}
+
+export interface TurnCapHttpEvent {
+  readonly sessionID?: string
+  readonly kind?: string
+  readonly model?: { providerID?: string; id?: string }
+  readonly request: Request
+  response?: Response
+}
+
+export interface TurnCapRetryEvent {
+  readonly sessionID?: string
+  readonly kind?: string
+  readonly model?: { providerID?: string; id?: string }
+  readonly error?: { status?: number } & Record<string, unknown>
+  readonly attempt?: number
+  decision: { retry: boolean; delay?: number }
 }
 
 export interface TurnCapRegistration {
@@ -31,6 +49,21 @@ export interface TurnCapContext {
     hook(
       name: "context",
       callback: (event: TurnCapEvent) => Promise<void> | void,
+      options?: { providerID?: string },
+    ): Promise<TurnCapRegistration>
+    hook(
+      name: "http.request",
+      callback: (event: TurnCapHttpEvent) => Promise<void> | void,
+      options?: { providerID?: string },
+    ): Promise<TurnCapRegistration>
+    hook(
+      name: "http.response",
+      callback: (event: TurnCapHttpEvent) => Promise<void> | void,
+      options?: { providerID?: string },
+    ): Promise<TurnCapRegistration>
+    hook(
+      name: "retry",
+      callback: (event: TurnCapRetryEvent) => Promise<void> | void,
       options?: { providerID?: string },
     ): Promise<TurnCapRegistration>
     compact(input: { sessionID: string }): Promise<unknown>
@@ -58,8 +91,52 @@ export function registerTurnCap(
   }
   if (options.guard === "fold") {
     // Do not swallow a refusal: passing the original draft defeats the guard.
-    return ctx.session.hook("context", async ({ model, messages }) => {
-      if (isPoliced(model, options)) foldReplay(messages, { trigger: options.trigger, hardCap: options.hardCap })
+    if (!options.fallbackOnTurnLimit) {
+      return ctx.session.hook("context", async ({ model, messages }) => {
+        if (isPoliced(model, options)) foldReplay(messages, { trigger: options.trigger, hardCap: options.hardCap })
+      })
+    }
+
+    const controller = createTurnFallback(options, logger)
+    const contextRegistration = ctx.session.hook("context", async ({ sessionID, model, messages }) => {
+      if (!isPoliced(model, options)) return
+      const emergencyLimits = controller.takeEmergencyLimits(sessionID, model)
+      if (emergencyLimits) {
+        try {
+          foldReplay(messages, emergencyLimits)
+          logger.info?.("turn-cap: emergency fold applied for host-native retry")
+        } catch (error) {
+          // foldReplay leaves rows untouched when refusing; let the host retry with the current draft.
+          logger.warn?.(`turn-cap: emergency fold refused locally; letting host retry current draft (${String(error)})`)
+        }
+        return
+      }
+      foldReplay(messages, { trigger: options.trigger, hardCap: options.hardCap })
+    })
+    const httpRegistrations = registerHttpFallback(ctx, options, logger, { controller })
+
+    // All-or-nothing hook registration: never leak half-registered guards on partial failure.
+    return Promise.allSettled([contextRegistration, httpRegistrations]).then(async (results) => {
+      const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected")
+      if (failed) {
+        const cleanups: Promise<unknown>[] = []
+        for (const r of results) {
+          if (r.status !== "fulfilled") continue
+          const value = r.value as TurnCapRegistration | TurnCapRegistration[]
+          if (Array.isArray(value)) cleanups.push(...value.map((reg) => reg.dispose()))
+          else cleanups.push(value.dispose())
+        }
+        await Promise.allSettled(cleanups)
+        throw failed.reason
+      }
+      const contextReg = (results[0] as PromiseFulfilledResult<TurnCapRegistration>).value
+      const httpRegs = (results[1] as PromiseFulfilledResult<TurnCapRegistration[]>).value
+      return {
+        async dispose() {
+          await contextReg.dispose()
+          await Promise.all(httpRegs.map((r) => r.dispose()))
+        },
+      }
     })
   }
   if (options.providerIDs.length === 0 && options.modelIDs.length === 0) {

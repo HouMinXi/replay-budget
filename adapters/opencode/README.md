@@ -171,3 +171,52 @@ Unit tests cover counting, trimming, folding, refusal, routing and hook lifecycl
 They do not call a model or touch a real session. On Linux with Bubblewrap,
 run `bash test/host.sh /absolute/path/to/opencode-cli` for a separate OpenCode V2 test.
 It uses a private network and a local test provider. Supply the executable, not a launcher.
+
+## Passive turn-limit 400 fallback
+
+Proactive folding relies on one local estimate of the relay's counting rule. Relay
+cap rules can also differ by route or change over time, so a request that proactive
+folding judged safe can still receive HTTP 400 for exceeding a turn limit.
+
+In `fold` mode `fallbackOnTurnLimit` (default `true`) registers `http.response` and
+`retry` hooks alongside the `context` fold hook, for policed `primary` requests only
+(`kind` omitted is treated as `primary`). The plugin never calls `fetch` itself and
+never rewrites wire JSON bodies:
+
+1. On HTTP 400 only, `http.response` inspects `response.clone().text()` for a
+   conversation-turn limit signature: structured `error.code` (or top-level `code`)
+   equal to `session_turn_limit_exceeded`, or an anchored turn-limit sentence at the
+   start of the `error.message` / `message` field (`已回复 N 轮，达到上限` / `已满 N 轮` /
+   `This conversation has reached N model turns`, any N; never hardcoded to 100 or 105).
+   Plain non-JSON bodies are matched with the same anchored rule. Malformed or
+   truncated JSON is never matched. Content-policy, rate-limit, quota and auth codes
+   or types (such as `cyber_policy` or `rate_limit_exceeded`) are rejected even if the
+   body mentions turn limits. The original `event.response` is left untouched.
+2. If the host's own `retry` hook then fires for that same session and model
+   (`attempt <= 2` and `error.status`, when present, equal to `400`), `retry`
+   consumes the one-shot mark and sets `decision = { retry: true, delay: 0 }`.
+   Concurrent or duplicate `retry` notifications cannot authorize a second retry.
+3. The host re-runs `context` hooks on a fresh draft array before its retry pass.
+   For that single pass only, the fold guard folds tighter (target derived from
+   `emergencyKeepTurns`, default `12`, and kept below `trigger` and `hardCap`)
+   using the same deterministic `foldReplay` cut as proactive folding (the archive
+   record stays `role: "assistant"`, tool calls and tool results stay paired, and
+   `prompt_cache_key` in the body and `model` stay unchanged). If emergency folding
+   refuses a malformed draft, rows are left untouched and the host retry proceeds
+   with the current draft.
+4. The host performs the retry through its own model request pipeline, so its
+   provider transport, custom `fetch` / fixed-IP proxy bindings, TLS settings,
+   redirect policy and `http.request` hooks (auth refresh, `User-Agent` and session
+   headers) run exactly as they do for any other host request. The plugin never
+   snapshots pre-hook headers and never bypasses provider transport.
+
+Safety boundaries:
+
+- Never retries `401`, `403` (including `cyber_policy`), `429`, `5xx`, a `400` that
+  is not a turn-limit error, `kind: "compaction"` responses, or non-policed models.
+- If the retry itself receives another turn-limit 400, that response is returned
+  without arming another retry (measured on OpenCode 2.6.7: a persistent turn-limit
+  400 sends exactly 2 upstream requests, 1 original plus at most 1 retry). A later
+  independent turn on the same session may be rescued once again.
+- Setting `fallbackOnTurnLimit: false` disables only the `http.response` and `retry`
+  hooks and keeps the proactive `context` fold hook.
