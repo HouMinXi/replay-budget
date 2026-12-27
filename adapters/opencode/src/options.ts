@@ -8,9 +8,12 @@ export interface TurnCapOptions {
   readonly guard: "trim" | "off" | "fold"
   readonly providerIDs: readonly string[]
   readonly modelIDs: readonly string[]
+  readonly fallbackOnTurnLimit: boolean
+  readonly emergencyKeepTurns: number
 }
 
 export const DEFAULT_COOLDOWN_MS = 30_000
+export const DEFAULT_EMERGENCY_KEEP_TURNS = 12
 
 function positiveInt(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback
@@ -28,6 +31,14 @@ function nonNegativeInt(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : fallback
 }
 
+function foldBoolOption(value: unknown, fallback: boolean, name: string): boolean {
+  if (value === undefined) return fallback
+  if (typeof value !== "boolean") {
+    throw new Error(`turn-cap: fold ${name} must be a boolean`)
+  }
+  return value
+}
+
 function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
 }
@@ -42,16 +53,25 @@ export function parseOptions(raw: unknown): TurnCapOptions {
   }
   let trigger: number
   let hardCap: number
+  let emergencyKeepTurns = DEFAULT_EMERGENCY_KEEP_TURNS
   if (fold && input.enabled !== false) {
     trigger = foldIntOption(input.trigger, DEFAULT_TRIGGER, "trigger")
     hardCap = foldIntOption(input.hardCap, DEFAULT_HARD_CAP, "hardCap")
     if (trigger < 10 || hardCap < 12 || trigger >= hardCap) {
       throw new Error("turn-cap: fold requires 10 <= trigger < hardCap with hardCap >= 12")
     }
+    emergencyKeepTurns = foldIntOption(input.emergencyKeepTurns, DEFAULT_EMERGENCY_KEEP_TURNS, "emergencyKeepTurns")
+    if (emergencyKeepTurns < 1) {
+      throw new Error("turn-cap: fold emergencyKeepTurns must be >= 1")
+    }
   } else {
     trigger = positiveInt(input.trigger, DEFAULT_TRIGGER)
     hardCap = Math.max(positiveInt(input.hardCap, DEFAULT_HARD_CAP), trigger)
   }
+  const fallbackOnTurnLimit =
+    fold && input.enabled !== false
+      ? foldBoolOption(input.fallbackOnTurnLimit, true, "fallbackOnTurnLimit")
+      : false
   return {
     enabled: input.enabled !== false,
     trigger,
@@ -60,6 +80,8 @@ export function parseOptions(raw: unknown): TurnCapOptions {
     guard: fold ? "fold" : input.guard === "off" ? "off" : "trim",
     providerIDs,
     modelIDs,
+    fallbackOnTurnLimit,
+    emergencyKeepTurns,
   }
 }
 

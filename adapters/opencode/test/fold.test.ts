@@ -14,8 +14,8 @@ async function setup(overrides = {}) {
     {
       session: {
         async hook(name, callback) {
-          assert.equal(name, "context")
-          fire = callback
+          assert.ok(name === "context" || name === "http.response" || name === "retry")
+          if (name === "context") fire = callback
           return { async dispose() {} }
         },
         async compact() {
@@ -456,7 +456,7 @@ test("fold: trigger and hardCap supplied via ctx.options are honored", async () 
     options: { guard: "fold", trigger: 92, hardCap: 100, providerIDs: [model.providerID], modelIDs: [model.id] },
     session: {
       async hook(name, callback) {
-        fire = callback
+        if (name === "context") fire = callback
         return { async dispose() {} }
       },
     },
@@ -535,24 +535,41 @@ test("fold: derived target scales for smaller relays and stays below trigger", a
 })
 
 test("fold: ctx.options, registration disposal and disable switch", async () => {
-  let hooks = 0,
-    disposed = 0
-  const ctx = {
-    options,
-    session: {
-      async hook() {
-        hooks++
-        return {
-          async dispose() {
-            disposed++
-          },
-        }
+  const run = async (opts, expectHooks) => {
+    let hooks = 0,
+      disposed = 0
+    const ctx = {
+      options: opts,
+      session: {
+        async hook() {
+          hooks++
+          return {
+            async dispose() {
+              disposed++
+            },
+          }
+        },
+      },
+    }
+    await (await registerTurnCap(ctx)).dispose()
+    assert.deepEqual([hooks, disposed], expectHooks)
+  }
+  await run(options, [3, 3])
+  await run({ ...options, fallbackOnTurnLimit: false }, [1, 1])
+
+  let disabledHooks = 0
+  await (await registerTurnCap(
+    {
+      session: {
+        async hook() {
+          disabledHooks++
+          return { async dispose() {} }
+        },
       },
     },
-  }
-  await (await registerTurnCap(ctx)).dispose()
-  await (await registerTurnCap(ctx, { ...options, enabled: false })).dispose()
-  assert.deepEqual([hooks, disposed], [1, 1])
+    { ...options, enabled: false },
+  )).dispose()
+  assert.equal(disabledHooks, 0)
 })
 
 test("fold: structure refusal names pairing/row cause and never advises switching models", async () => {
@@ -609,4 +626,67 @@ test("fold: convergence guard refusal is distinct from pairing refusal and leave
     return true
   })
   assert.deepEqual(rows, snap)
+})
+
+test("fold options: fallbackOnTurnLimit and emergencyKeepTurns validated strictly", async () => {
+  const ok = await setup({ fallbackOnTurnLimit: true, emergencyKeepTurns: 20 })
+  assert.equal(typeof ok, "function")
+  const ok2 = await setup({ emergencyKeepTurns: 1, trigger: 10, hardCap: 12 })
+  assert.equal(typeof ok2, "function")
+
+  for (const bad of [
+    { fallbackOnTurnLimit: "yes" },
+    { fallbackOnTurnLimit: null },
+    { emergencyKeepTurns: 0 },
+    { emergencyKeepTurns: -1 },
+    { emergencyKeepTurns: null },
+    { emergencyKeepTurns: 2.5 },
+    { emergencyKeepTurns: "12" },
+  ]) {
+    await assert.rejects(
+      async () => registerTurnCap({ session: { async hook() { return { async dispose() {} } } } }, { ...options, ...bad }),
+      /turn-cap: fold/,
+    )
+  }
+})
+
+test("fold prefix stability: byte-identical outgoing prefix across epochs after fold (cache protection)", () => {
+  // Rebuild fresh row objects each turn, simulating OpenCode projecting history from DB
+  // (WeakMap object identity does NOT carry over, so stability must come from deterministic cut).
+  const limit = { trigger: 95, hardCap: 100 }
+  const baseRows = () => {
+    const rows: unknown[] = [user("initial task")]
+    for (let i = 0; i < 120; i++) {
+      rows.push(...batch(i * 10, 1))
+    }
+    return rows
+  }
+
+  const first = baseRows()
+  foldReplay(first, limit)
+  const prefixOf = (rows: unknown[]) => JSON.stringify(rows.slice(0, 10))
+
+  const p0 = prefixOf(first)
+  assert.ok(p0.includes("Earlier history"), "expected a fold record to exist at first fold")
+
+  let stableRun = 1
+  let maxStableRun = 1
+  let changedCount = 0
+  let prevPrefix = p0
+  for (let step = 1; step <= 30; step++) {
+    const next = baseRows()
+    for (let extra = 0; extra < step; extra++) next.push(assistant(text(`tail-${extra}`)))
+    foldReplay(next, limit)
+    const p = prefixOf(next)
+    if (p === prevPrefix) {
+      stableRun++
+      maxStableRun = Math.max(maxStableRun, stableRun)
+    } else {
+      changedCount++
+      stableRun = 1
+      prevPrefix = p
+    }
+  }
+  assert.ok(maxStableRun >= 20, `fold prefix must stay byte-identical for >=20 appended turns, max run ${maxStableRun}`)
+  assert.ok(changedCount <= 1, `prefix must not churn on every turn (changed ${changedCount} times over 30 turns)`)
 })

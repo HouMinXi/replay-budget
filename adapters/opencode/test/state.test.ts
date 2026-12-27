@@ -26,6 +26,8 @@ test("parseOptions: defaults", () => {
     guard: "trim",
     providerIDs: [],
     modelIDs: [],
+    fallbackOnTurnLimit: false,
+    emergencyKeepTurns: 12,
   })
 })
 
