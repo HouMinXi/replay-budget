@@ -1449,3 +1449,157 @@ test("client disconnect DURING streaming aborts upstream stream", async () => {
     await mock.close()
   }
 })
+
+test("compaction requests never fold or 400-retry even when compactionUpstreamUrl is not configured", async () => {
+  const seenBodies = []
+  let mainHits = 0
+  const main = await startMock(async (req, res) => {
+    mainHits++
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    seenBodies.push(Buffer.concat(chunks).toString("utf8"))
+    res.writeHead(400, { "content-type": "application/json" })
+    res.end(JSON.stringify({ error: { code: "session_turn_limit_exceeded", message: "reached 100 model turns" } }))
+  })
+  const p = await startProxy("http://127.0.0.1:" + main.port, {
+    trigger: 6,
+    keepTurns: 3,
+    emergencyKeepTurns: 2,
+    hardCap: 20,
+  })
+  try {
+    const origInput = bigInput(25)
+    const res = await fetch(p.url + "/api/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) },
+      body: JSON.stringify({ model: "main-m", input: origInput }),
+    })
+    assert.equal(res.status, 400)
+    await res.text()
+    assert.equal(mainHits, 1, "compaction on main upstream must NOT be 400-retried")
+    const got = JSON.parse(seenBodies[0])
+    assert.equal(JSON.stringify(got.input), JSON.stringify(origInput), "compaction input must not be folded on main upstream")
+  } finally {
+    await p.proxy.close()
+    await main.close()
+  }
+})
+
+test("compaction header allowlist forwards only safe headers and drops custom credential headers", async () => {
+  let flashGot = null
+  const flash = await startMock(async (req, res) => {
+    for await (const c of req) void c
+    flashGot = { headers: req.headers, model: null }
+    res.writeHead(200, { "content-type": "text/event-stream" })
+    res.end(SSE_BODY)
+  })
+  const p = await startProxy("http://127.0.0.1:9", {
+    compactionUpstreamUrl: "http://127.0.0.1:" + flash.port + "/v1",
+    compactionApiKey: "allowlist-comp-key",
+  })
+  try {
+    const res = await fetch(p.url + "/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }),
+        "user-agent": "CodexTestUA/9.9",
+        "originator": "codex_cli_rs",
+        "x-goog-api-key": "must-not-leak-google-key",
+        "x-custom-auth": "must-not-leak-custom",
+        "proxy-authorization": "Basic dGVzdA==",
+      },
+      body: JSON.stringify({ model: "m", input: [{ type: "message", role: "user", content: "hi" }] }),
+    })
+    assert.equal(res.status, 200)
+    await res.text()
+    assert.ok(flashGot)
+    assert.equal(flashGot.headers["user-agent"], "CodexTestUA/9.9")
+    assert.equal(flashGot.headers["originator"], "codex_cli_rs")
+    assert.equal(flashGot.headers["authorization"], "Bearer allowlist-comp-key")
+    assert.equal(flashGot.headers["x-goog-api-key"], undefined)
+    assert.equal(flashGot.headers["x-custom-auth"], undefined)
+    assert.equal(flashGot.headers["proxy-authorization"], undefined)
+    assert.equal(flashGot.headers["cookie"], undefined)
+  } finally {
+    await p.proxy.close()
+    await flash.close()
+  }
+})
+
+test("400 error body exceeding maxDrainBytes returns clean 502 JSON and never retries", async () => {
+  let mainHits = 0
+  const main = await startMock(async (req, res) => {
+    mainHits++
+    for await (const c of req) void c
+    res.writeHead(400, { "content-type": "text/plain" })
+    res.end(Buffer.alloc(4096, 120))
+  })
+  const p = await startProxy("http://127.0.0.1:" + main.port, { maxDrainBytes: 1024 })
+  try {
+    const res = await fetch(p.url + "/api/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", input: bigInput(5) }),
+    })
+    assert.equal(res.status, 502)
+    const j = JSON.parse(await res.text())
+    assert.match(j.error.message, /drain limit/)
+    assert.equal(mainHits, 1)
+  } finally {
+    await p.proxy.close()
+    await main.close()
+  }
+})
+
+test("upstream timeout timers are cleared once response closes (normal finish and compaction)", async () => {
+  const activeTimers = new Map()
+  let seq = 0
+  let clearCalls = 0
+  const fakeSetTimeout = (fn, ms) => {
+    const handle = { id: ++seq, unref() {} }
+    activeTimers.set(handle, { fn, ms })
+    return handle
+  }
+  const fakeClearTimeout = (handle) => {
+    clearCalls++
+    activeTimers.delete(handle)
+  }
+  const sleepReal = (ms) => new Promise((r) => globalThis.setTimeout(r, ms))
+  const upstream = await startMock(async (req, res) => {
+    for await (const c of req) void c
+    res.writeHead(200, { "content-type": "text/event-stream" })
+    res.end(SSE_BODY)
+  })
+  const p = await startProxy("http://127.0.0.1:" + upstream.port, {
+    compactionUpstreamUrl: "http://127.0.0.1:" + upstream.port + "/v1",
+    compactionApiKey: "timer-test-key",
+    setTimeoutImpl: fakeSetTimeout,
+    clearTimeoutImpl: fakeClearTimeout,
+  })
+  try {
+    const r1 = await fetch(p.url + "/api/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "m", input: [] }),
+    })
+    assert.equal(r1.status, 200)
+    await r1.text()
+
+    const r2 = await fetch(p.url + "/api/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) },
+      body: JSON.stringify({ model: "m", input: [] }),
+    })
+    assert.equal(r2.status, 200)
+    await r2.text()
+
+    // Give ServerResponse 'close' event loop turn to run
+    for (let i = 0; i < 50 && activeTimers.size > 0; i++) await sleepReal(10)
+    assert.equal(activeTimers.size, 0, "all upstream timers must be cleared after responses finish")
+    assert.ok(clearCalls >= 2, "clearTimeout must be invoked")
+  } finally {
+    await p.proxy.close()
+    await upstream.close()
+  }
+})

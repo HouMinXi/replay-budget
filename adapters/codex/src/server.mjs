@@ -316,6 +316,12 @@ export function createTurnFoldProxy(opts) {
   const compactionApiKeyOption = typeof opts.compactionApiKey === "string" ? opts.compactionApiKey : undefined
   const compactionTimeoutMs =
     Number.isFinite(opts.compactionTimeoutMs) && opts.compactionTimeoutMs > 0 ? opts.compactionTimeoutMs : 180_000
+  const maxDrainBytes =
+    Number.isInteger(opts.maxDrainBytes) && opts.maxDrainBytes > 0 ? opts.maxDrainBytes : MAX_BODY_BYTES
+  const shutdownDrainMs =
+    Number.isFinite(opts.shutdownDrainMs) && opts.shutdownDrainMs >= 0 ? opts.shutdownDrainMs : 3_000
+  const setTimeoutImpl = opts.setTimeoutImpl || setTimeout
+  const clearTimeoutImpl = opts.clearTimeoutImpl || clearTimeout
 
   const trigger = Number.isInteger(opts.trigger) ? opts.trigger : 90
   const keepTurns = Number.isInteger(opts.keepTurns) ? opts.keepTurns : 60
@@ -394,11 +400,11 @@ export function createTurnFoldProxy(opts) {
         }
       }
 
-      const routeCompaction =
-        compactionBase !== null &&
+      const isCompReq =
         req.method === "POST" &&
         pathname.endsWith("/responses") &&
         isCompactionRequest(req.headers, parsedBody)
+      const routeCompaction = compactionBase !== null && isCompReq
 
       if (routeCompaction) {
         // Never forward an unparsed body to the compaction upstream with main model settings.
@@ -440,18 +446,23 @@ export function createTurnFoldProxy(opts) {
         delete compObj.include
         const compBodyToSend = Buffer.from(JSON.stringify(compObj), "utf8")
 
-        const compHeaders = forwardHeaders(req.headers, compBodyToSend)
-        compHeaders.authorization = "Bearer " + key
-        delete compHeaders["x-api-key"]
-        delete compHeaders["api-key"]
-        delete compHeaders.cookie
-        delete compHeaders["content-encoding"]
+        // Forward only an explicit allowlist of safe headers; never pass gateway keys, cookies or custom tokens.
+        const compHeaders = {
+          "content-type": "application/json",
+          "content-length": String(compBodyToSend.length),
+          authorization: "Bearer " + key,
+        }
+        for (const safeName of ["user-agent", "accept", "originator", "openai-beta"]) {
+          const val = req.headers[safeName]
+          if (typeof val === "string" && val) compHeaders[safeName] = val
+        }
 
+        const { signal: compSignal } = makeSignalWithTimeout(clientAbort.signal, compactionTimeoutMs, res)
         const compUpstream = await fetchImpl(compTargetUrl, {
           method: "POST",
           headers: compHeaders,
           body: compBodyToSend,
-          signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(compactionTimeoutMs)]),
+          signal: compSignal,
           redirect: "manual",
         })
         logger.info?.(
@@ -462,7 +473,7 @@ export function createTurnFoldProxy(opts) {
       }
 
       let bodyToSend = rawBody
-      if (canInspectBody && parsedBody && typeof parsedBody === "object" && shouldFoldRequest(pathname, parsedBody)) {
+      if (!isCompReq && canInspectBody && parsedBody && typeof parsedBody === "object" && shouldFoldRequest(pathname, parsedBody)) {
         const folded = foldResponsesInput(parsedBody.input, { trigger, keepTurns, hardCap })
         if (folded) {
           bodyToSend = Buffer.from(JSON.stringify({ ...parsedBody, input: folded.input }), "utf8")
@@ -475,8 +486,7 @@ export function createTurnFoldProxy(opts) {
       const headers = forwardHeaders(req.headers, bodyToSend)
 
       const sendOnce = async (sendHeaders, sendBody) => {
-        const timeoutSignal = AbortSignal.timeout(upstreamTimeoutMs)
-        const signal = AbortSignal.any([clientAbort.signal, timeoutSignal])
+        const { signal } = makeSignalWithTimeout(clientAbort.signal, upstreamTimeoutMs, res)
         return fetchImpl(targetUrl, {
           method: req.method || "POST",
           headers: sendHeaders,
@@ -490,6 +500,7 @@ export function createTurnFoldProxy(opts) {
 
       if (
         upstream.status === 400 &&
+        !isCompReq &&
         canInspectBody &&
         parsedBody &&
         shouldFoldRequest(pathname, parsedBody) &&
@@ -502,7 +513,7 @@ export function createTurnFoldProxy(opts) {
           for await (const chunk of upstream.body) {
             total += chunk.length
             chunks.push(Buffer.from(chunk))
-            if (total > MAX_BODY_BYTES) {
+            if (total > maxDrainBytes) {
               truncated = true
               break
             }
@@ -510,6 +521,10 @@ export function createTurnFoldProxy(opts) {
         }
         if (truncated) {
           await upstream.body?.cancel?.().catch(() => {})
+          sendJsonAndClose(req, res, 502, {
+            error: { message: "turn-fold: upstream 400 body exceeded drain limit" },
+          })
+          return
         }
         const errBuffer = Buffer.concat(chunks)
         let replaced = false
@@ -555,6 +570,13 @@ export function createTurnFoldProxy(opts) {
     }
   })
 
+  const makeSignalWithTimeout = (clientSignal, timeoutMs, res) => {
+    const ctrl = new AbortController()
+    const timer = setTimeoutImpl(() => ctrl.abort(), timeoutMs)
+    res.once("close", () => clearTimeoutImpl(timer))
+    return { signal: AbortSignal.any([clientSignal, ctrl.signal]), timer }
+  }
+
   return {
     server,
     listen() {
@@ -569,10 +591,25 @@ export function createTurnFoldProxy(opts) {
         })
       })
     },
-    close() {
+    close(closeOpts = {}) {
+      const drainMs =
+        Number.isFinite(closeOpts.drainMs) && closeOpts.drainMs >= 0 ? closeOpts.drainMs : shutdownDrainMs
       return new Promise((resolve) => {
-        server.closeAllConnections?.()
-        server.close(() => resolve())
+        let settled = false
+        let timer = null
+        const done = () => {
+          if (settled) return
+          settled = true
+          if (timer) clearTimeoutImpl(timer)
+          resolve()
+        }
+        server.close(done)
+        if (typeof server.closeIdleConnections === "function") server.closeIdleConnections()
+        timer = setTimeoutImpl(() => {
+          server.closeAllConnections?.()
+          done()
+        }, drainMs)
+        if (timer && typeof timer.unref === "function") timer.unref()
       })
     },
   }

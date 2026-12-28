@@ -262,3 +262,82 @@ test("cli compaction env vars map to startup line without printing secret; white
   assert.ok(!r2.stdout.includes("compaction route ->"), "whitespace-only compaction upstream must not enable route")
   assert.equal(r2.code, 0)
 })
+
+test("SIGTERM during an active stream lets the in-flight response drain cleanly before exit 0", async () => {
+  let sentPart1 = null
+  const server = http.createServer(async (req, res) => {
+    for await (const c of req) void c
+    res.writeHead(200, { "content-type": "application/octet-stream", connection: "close" })
+    res.write("part-one|")
+    res.flushHeaders?.()
+    sentPart1()
+    setTimeout(() => {
+      res.write("part-two-done")
+      res.end()
+    }, 200)
+  })
+  await new Promise((r) => server.listen(0, "127.0.0.1", r))
+  const upPort = server.address().port
+
+  const child = spawn(process.execPath, [CLI_PATH, "--listen", "127.0.0.1", "--port", "0", "--upstream", `http://127.0.0.1:${upPort}`], {
+    env: cleanEnv(),
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  let stdout = ""
+  let stderr = ""
+  child.stdout.on("data", (d) => { stdout += d.toString() })
+  child.stderr.on("data", (d) => { stderr += d.toString() })
+
+  let exited = null
+  child.on("close", (code, signal) => { exited = { code, signal } })
+
+  try {
+    const t0 = Date.now()
+    while (Date.now() - t0 < 5000 && !stdout.includes("listening on")) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    const m = /listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout)
+    assert.ok(m, `proxy did not start listening: ${stdout} ${stderr}`)
+    const pPort = Number(m[1])
+
+    let resolvePart1
+    const part1Promise = new Promise((r) => { resolvePart1 = r })
+    sentPart1 = resolvePart1
+
+    const result = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: "127.0.0.1", port: pPort, path: "/v1/responses", method: "POST",
+        headers: { "content-type": "text/plain", "content-length": 6 },
+      }, (res) => {
+        const chunks = []
+        let gotFirst = false
+        res.on("data", (c) => {
+          chunks.push(c)
+          if (!gotFirst && Buffer.concat(chunks).toString("utf8").includes("part-one|")) {
+            gotFirst = true
+            child.kill("SIGTERM")
+          }
+        })
+        res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }))
+        res.on("error", reject)
+      })
+      req.on("error", reject)
+      req.write("stream")
+      req.end()
+    })
+    await part1Promise
+    const tEnd = Date.now()
+    while (!exited && Date.now() - tEnd < 5000) await new Promise((r) => setTimeout(r, 20))
+
+    assert.equal(result.status, 200)
+    assert.equal(result.body, "part-one|part-two-done", "in-flight stream must not be cut off by SIGTERM")
+    assert.deepEqual(exited, { code: 0, signal: null }, `expected clean exit 0, got ${JSON.stringify(exited)} stderr=${stderr}`)
+  } finally {
+    if (!exited) {
+      try { child.kill("SIGKILL") } catch {}
+      await new Promise((r) => child.on("close", r))
+    }
+    server.closeAllConnections?.()
+    await new Promise((r) => server.close(r))
+  }
+})

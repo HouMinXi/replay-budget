@@ -147,8 +147,10 @@ Never retried or passively refolded: `401`, `403` (including `cyber_policy` and 
 `5xx`, non-turn-limit `400`, `/responses/compact` requests, `previous_response_id` bodies, or requests
 encoded with non-identity `content-encoding`. The turn-limit matcher inspects at most the first 256 KiB and never matches malformed or truncated
 JSON. Error bodies up to the 64 MiB drain cap are returned **byte-for-byte intact** (with exact
-`content-length` set and `content-encoding` stripped since fetch already decoded the stream). Only
-pathological error bodies exceeding 64 MiB cancel their remaining stream and are never retried.
+`content-length` set and `content-encoding` stripped since fetch already decoded the stream).
+Pathological error bodies exceeding 64 MiB cancel their remaining stream, are never retried, and
+return a clean synthesized 502 JSON error rather than truncated bytes (tests override the drain
+limit via `maxDrainBytes`).
 
 ### Redirects, `set-cookie` and streaming
 
@@ -170,10 +172,11 @@ pathological error bodies exceeding 64 MiB cancel their remaining stream and are
 - **Does not fold `previous_response_id` chains.** If a server-side session chains via
   `previous_response_id`, `input` only carries deltas; folding deltas cannot reduce server-side history.
 - **Loopback listener is unauthenticated by design.** Only bind to loopback on a trusted machine.
-- **Does not run OpenAI remote compaction for you.** Native `/compact` goes to the model via
-  `/responses` or `/responses/compact`; a `/responses` compaction prompt that already exceeds the
-  relay's turn cap is rescued by the passive 400 fallback only if its old history folds cleanly, so
-  keep proactive `trigger` below the cap (default 90) so sessions reach `/compact` while still small.
+- **Does not run OpenAI remote compaction for you.** Native `/compact` requests are marked
+  `request_kind: "compaction"` and are **never folded or retried** by this proxy: they go to
+  `compactionUpstreamUrl` when configured (recommended, so they run on a fast dedicated model) or
+  pass through unchanged to the main upstream. Keep proactive `trigger` below the relay turn cap
+  (default 90 vs 100) on ordinary turns so sessions compact while still small.
 - Full history is not lost locally: Codex keeps its own rollout/session files; only the outgoing wire
   copy is folded.
 
@@ -200,11 +203,32 @@ Runs three legs against a loopback mock enforcing 100 model blocks per request:
 
 ## Compaction routing to a dedicated model
 
-Codex `/compact` (manual or native auto-compaction) marks its `/responses` request with `request_kind: "compaction"` in the `x-codex-turn-metadata` header and/or `client_metadata`. When `compactionUpstreamUrl` (or `--compaction-upstream` / `TURN_FOLD_COMPACTION_UPSTREAM`) is configured, this proxy routes only those compaction requests to that base URL and rewrites `model` to `compactionModel` (default `yinhe-flash`):
+Codex `/compact` (manual or native auto-compaction) marks its `/responses` request with `request_kind: "compaction"` in the `x-codex-turn-metadata` header and/or `client_metadata`. Compaction requests **never run proactive folding and never trigger the passive 400 fold-and-retry**, whether or not compaction routing is configured. Ordinary model turns (`request_kind` absent or `"turn"`) follow the existing main-upstream and turn-fold behavior unchanged.
 
-- `--compaction-upstream https://oneapi.yhroot.com/v1` (`TURN_FOLD_COMPACTION_UPSTREAM`): base URL of the compaction backend. It may include a path prefix such as `/v1` or `/api/v1`; the proxy appends `/responses`. Leave unset to keep all requests on the main upstream.
+When `compactionUpstreamUrl` (or `--compaction-upstream` / `TURN_FOLD_COMPACTION_UPSTREAM`) is configured, compaction requests are routed to that base URL with `model` rewritten to `compactionModel` (default `yinhe-flash`). When it is not configured, compaction requests pass through unchanged on the main upstream (still never folded or retried):
+
+- `--compaction-upstream https://oneapi.yhroot.com/v1` (`TURN_FOLD_COMPACTION_UPSTREAM`): base URL of the compaction backend. It may include a path prefix such as `/v1` or `/api/v1`; the proxy appends `/responses`.
 - `--compaction-model yinhe-flash` (`TURN_FOLD_COMPACTION_MODEL`): model slug sent to the compaction backend.
-- `--compaction-api-key-env ONEAPI_API_KEY` (`TURN_FOLD_COMPACTION_API_KEY_ENV`): environment variable holding the compaction backend API key. The proxy sends it as `Authorization: Bearer <key>` and strips the client's `x-api-key` header, so main-gateway credentials never leak to the compaction backend. If the key is missing/empty, compaction requests fail closed with HTTP 503 and are never sent to either upstream.
-- Request cleanup for cross-model compaction: removes `type: "reasoning"` items from `input` and drops `tools`, `tool_choice`, `parallel_tool_calls`, `reasoning`, `text` and `include` so the compaction model only produces a text handoff summary. `store` is set to `false`. Header `authorization` is replaced with the compaction key, and client `x-api-key`, `api-key` and `cookie` are stripped so main-gateway credentials or session cookies never reach the compaction backend. Codex 0.178 compaction requests are sent to `/responses` (verified via `app-server`); other paths continue to the main upstream.
-- Fail-closed behavior: compaction requests with a missing/empty key return HTTP 503 (no upstream call); a compaction marker with a non-JSON, compressed or non-object body returns HTTP 400 (no upstream call, never forwarding main model settings). Self-loops to the proxy's own port are refused with 503, including IPv4-mapped IPv6 hostnames normalized by WHATWG URL parsing.
-- Compaction requests never run proactive folding and never trigger the passive 400 fold-and-retry against the main upstream. Ordinary model turns (`request_kind` absent or `"turn"`) follow the existing main-upstream and turn-fold behavior unchanged.
+- `--compaction-api-key-env ONEAPI_API_KEY` (`TURN_FOLD_COMPACTION_API_KEY_ENV`): environment variable holding the compaction backend API key.
+- Header allowlist: the proxy sends `authorization: Bearer <compaction key>`, `content-type: application/json`, `content-length`, and optionally passes through `user-agent`, `accept`, `originator` and `openai-beta`. No other client headers (including `x-api-key`, `api-key`, `cookie` or custom key headers) are forwarded to the compaction backend.
+- Request cleanup for cross-model compaction: removes `type: "reasoning"` items from `input` and drops `tools`, `tool_choice`, `parallel_tool_calls`, `reasoning`, `text` and `include` so the compaction model only produces a text handoff summary. `store` is set to `false`. Codex 0.178 compaction requests are sent to `/responses` (verified via `app-server`); other paths continue to the main upstream.
+- Fail-closed behavior: when compaction routing is configured, a missing/empty compaction key returns HTTP 503 (no upstream call), and a compaction marker with a non-JSON, compressed or non-object body returns HTTP 400 (no upstream call). Self-loops to the proxy's own port are refused with 503, including IPv4-mapped IPv6 hostnames normalized by WHATWG URL parsing.
+
+## Shutdown behavior
+
+On `SIGINT`/`SIGTERM` (e.g. `systemctl --user restart`), `cli.mjs` stops accepting new connections, closes idle keep-alive sockets and lets in-flight responses finish for up to 3 seconds (`shutdownDrainMs`); after 3 seconds any remaining open connections are closed and the process exits 0. Restart during active conversations can still cut a turn if it runs longer than the drain window; schedule restarts while idle when possible.
+
+## Local governance and hook-trust launcher
+
+`adapters/codex/governance/` contains optional local governance helpers for Codex on a trusted workstation where the owner explicitly wants governance hooks to run without interactive trust prompts:
+
+- `gov.py` (stdlib Python, offline, Python 3.10+): hook audit (`SessionEnd`/`SubagentStop`/`PostCompact`) writing `0600` files (permissions tightened on each write) under `0700` directories with cross-process file locking, candidate-only skill improvement notes in `~/.codex/skill-candidates/` (never auto-promoted, never placed in skill roots, never overwriting existing non-candidate files or symlinks, broad secret redaction), read-only subagent audits (`--apply` archives stale threads with known timestamps via `app-server` `thread/archive` RPC, never touching threads with missing timestamps or when schema columns are absent), `AGENTS.md` budget/duplicate audit and `skills/list` counts. All RPC calls pass `--dangerously-bypass-hook-trust` consistently, fail fast if `app-server` does not initialize in 10s, and report errors as single JSON objects with exit code 1 instead of tracebacks.
+- `codex-launch.sh`: thin POSIX shell wrapper running `exec "$real_bin" --dangerously-bypass-hook-trust "$@"` with `real_bin` fixed to `/usr/lib/chatgpt/resources/codex` (override only via `CODEX_GOV_TEST_REAL_BIN` for offline tests). It requires an absolute executable regular file and exits 2 otherwise.
+- `install_launch.py`: dry-run-by-default installer (`--apply` to install, `--uninstall --apply` to revert):
+  1. Copies `gov.py` and `codex-launch.sh` into a fixed install directory (`~/.local/lib/codex-governance` by default; `CODEX_GOV_INSTALL_DIR` overrides for tests) and points **all** entry points there, so deleting git worktrees never leaves dangling launcher paths.
+  2. Points `~/.local/bin/codex` symlink at the installed wrapper (refuses to overwrite a non-symlink regular file).
+  3. Inserts one idempotent marker block into `~/.local/bin/chatgpt` before its single top-level `exec ` line exporting `CODEX_CLI_PATH` via `shlex.quote` (Codex desktop's Electron app-server launcher honors `CODEX_CLI_PATH`). Refuses to edit wrappers with zero or multiple top-level `exec` lines. Preserves `chatgpt`/`config.toml` symlinks by writing their resolved targets.
+  4. Updates `~/.codex/config.toml` `[mcp_servers.node_repl.env]` `CODEX_CLI_PATH` and existing `gov.py hook` `command` lines using TOML-safe string encoding.
+  5. On the **first** `--apply`, saves unmodified copies of the pre-install `chatgpt` and `config.toml` (and original modes and prior symlink target) into a unique `~/.local/share/codex-config-backups/pre-install-<UTC-timestamp>/` directory recorded in `<install_dir>/install-state.json`. Later `--apply` runs never overwrite this original snapshot. `--uninstall --apply` restores those exact original files and prior symlink state, then removes the installed copies and manifest. All writes are atomic and roll back on partial failure.
+
+Tests live in `tests/test_codex_gov.py` and `tests/test_codex_launch.py` (stdlib only, run offline under `pytest` on Python 3.10+). Proxy Node tests are `adapters/codex/test/*.test.mjs` (`npm test` inside `adapters/codex`); upgrade scripts should run `node --test adapters/codex/test/*.test.mjs` rather than asserting a fixed test count. Rollback of a deployed proxy version is `git -C <runtime-dir> checkout --detach <previous-commit>` plus `systemctl --user restart codex-turn-fold.service` while idle; rollback of launcher wiring is `python3 <checkout>/adapters/codex/governance/install_launch.py --uninstall --apply` (run it from a checkout such as the fixed `<runtime-dir>` path; `install_launch.py` reads the manifest from `install_dir` and is not itself copied into `install_dir`).
