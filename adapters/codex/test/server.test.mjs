@@ -8,6 +8,7 @@ import {
   isTurnLimitError,
   isLoopbackHost,
   forwardHeaders,
+  isCompactionRequest,
 } from "../src/server.mjs"
 import { NOTICE } from "../src/fold.mjs"
 
@@ -155,6 +156,613 @@ test("proxy refuses non-loopback listen hosts and non-origin/credential upstream
   assert.ok(!credErr.includes("supersecretpw"), "error message must not echo secret from upstream URL")
   assert.doesNotThrow(() => createTurnFoldProxy({ listenHost: "127.0.0.1", upstreamUrl: "http://127.0.0.1:20128" }))
   assert.doesNotThrow(() => createTurnFoldProxy({ listenHost: "127.0.0.1", upstreamUrl: "http://127.0.0.1:20128/" }))
+})
+
+test("isCompactionRequest matches only explicit compaction metadata markers", () => {
+  assert.equal(isCompactionRequest({ "x-codex-turn-metadata": '{"request_kind":"compaction"}' }, null), true)
+  assert.equal(isCompactionRequest({ "X-Codex-Turn-Metadata": '{"request_kind":"compaction"}' }, {}), true)
+  assert.equal(
+    isCompactionRequest({}, { client_metadata: { "x-codex-turn-metadata": '{"request_kind":"compaction"}' } }),
+    true,
+  )
+  assert.equal(isCompactionRequest({}, { client_metadata: { request_kind: "compaction" } }), true)
+
+  assert.equal(isCompactionRequest({ "x-codex-turn-metadata": '{"request_kind":"turn"}' }, null), false)
+  assert.equal(isCompactionRequest({}, { client_metadata: { request_kind: "memory" } }), false)
+  assert.equal(isCompactionRequest({ "x-codex-turn-metadata": '{"request_kind":"prewarm"}' }, null), false)
+  assert.equal(
+    isCompactionRequest({ "x-codex-turn-metadata": "{not json" }, { input: [{ type: "message", content: "request_kind compaction" }] }),
+    false,
+  )
+  assert.equal(isCompactionRequest({}, { input: [{ type: "message", content: "please compact this" }] }), false)
+  assert.equal(isCompactionRequest({}, null), false)
+  assert.equal(isCompactionRequest({}, { client_metadata: { "x-codex-turn-metadata": { request_kind: "compaction" } } }), false)
+  assert.equal(isCompactionRequest({}, { client_metadata: { "x-codex-turn-metadata": ["compaction"] } }), false)
+  assert.equal(isCompactionRequest({}, { client_metadata: 42 }), false)
+  assert.equal(isCompactionRequest(null, [1, 2, 3]), false)
+})
+
+test("compaction routes to Flash model/upstream with its own credential and sanitized body; normal turns stay on main", async () => {
+  const mainRequests = []
+  const flashRequests = []
+  const mainKey = "main-" + "test-key"
+  const flashKey = "flash-" + "test-key"
+  const makeHandler = (requests) => async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    requests.push({
+      path: req.url,
+      body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+      authHeader: req.headers.authorization || "",
+      xApiKey: req.headers["x-api-key"] || "",
+      apiKeyAlt: req.headers["api-key"] || "",
+      cookie: req.headers.cookie || "",
+    })
+    res.writeHead(200, { "content-type": "text/event-stream" })
+    res.end(SSE_BODY)
+  }
+  const main = await startMock(makeHandler(mainRequests))
+  const flash = await startMock(makeHandler(flashRequests))
+  const envName = "TURN_FOLD_TEST_FLASH_KEY"
+  const oldKey = process.env[envName]
+  process.env[envName] = flashKey
+  const p = await startProxy("http://127.0.0.1:" + main.port, {
+    compactionUpstreamUrl: "http://127.0.0.1:" + flash.port + "/v1",
+    compactionModel: "yinhe-flash",
+    compactionApiKeyEnv: envName,
+  })
+  try {
+    const compact = await fetch(p.url + "/api/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + mainKey,
+        "x-api-key": mainKey,
+        "api-key": "alt-main-key",
+        cookie: "session=super-private-cookie",
+        "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }),
+      },
+      body: JSON.stringify({
+        model: "main-model",
+        store: true,
+        tools: [{ type: "function", name: "exec_command", parameters: { type: "object" } }],
+        tool_choice: "auto",
+        reasoning: { effort: "max" },
+        input: [
+          { type: "message", role: "user", content: [{ type: "input_text", text: "task BLUE-42" }] },
+          { type: "reasoning", summary: [], encrypted_content: "opaque-blob" },
+          { type: "function_call", call_id: "c1", name: "exec_command", arguments: "{}" },
+          { type: "function_call_output", call_id: "c1", output: "ok" },
+          { type: "message", role: "user", content: [{ type: "input_text", text: "summarize history" }] },
+        ],
+      }),
+    })
+    assert.equal(compact.status, 200)
+    assert.equal(mainRequests.length, 0, "compaction must not hit main upstream")
+    assert.equal(flashRequests.length, 1, "exactly one request to Flash")
+    const fr = flashRequests[0]
+    assert.equal(fr.path, "/v1/responses")
+    assert.equal(fr.body.model, "yinhe-flash")
+    assert.equal(fr.authHeader, "Bearer " + flashKey)
+    assert.equal(fr.xApiKey, "", "main x-api-key must not be forwarded to Flash")
+    assert.equal(fr.apiKeyAlt, "", "main api-key must not be forwarded to Flash")
+    assert.equal(fr.cookie, "", "client cookie must not be forwarded to Flash")
+    assert.equal(fr.body.store, false)
+    assert.equal(fr.body.tools, undefined)
+    assert.equal(fr.body.tool_choice, undefined)
+    assert.equal(fr.body.reasoning, undefined)
+    const types = fr.body.input.map((it) => it.type)
+    assert.deepEqual(types, ["message", "function_call", "function_call_output", "message"])
+    assert.ok(JSON.stringify(fr.body.input).includes("BLUE-42"), "task content preserved")
+
+    // Ordinary turn with no metadata -> main upstream untouched
+    const ordinary = await fetch(p.url + "/api/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + mainKey, "x-api-key": mainKey },
+      body: JSON.stringify({ model: "main-model", input: [{ type: "message", role: "user", content: "task" }] }),
+    })
+    assert.equal(ordinary.status, 200)
+    await ordinary.text()
+    assert.equal(mainRequests.length, 1)
+    assert.equal(mainRequests[0].path, "/api/v1/responses")
+    assert.equal(mainRequests[0].body.model, "main-model")
+    assert.equal(mainRequests[0].authHeader, "Bearer " + mainKey)
+    assert.equal(mainRequests[0].xApiKey, mainKey, "normal turns keep client x-api-key on main upstream")
+    assert.equal(flashRequests.length, 1)
+
+    // Explicit turn metadata -> main upstream
+    const turnMarked = await fetch(p.url + "/api/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + mainKey,
+        "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn" }),
+      },
+      body: JSON.stringify({ model: "main-model", input: [{ type: "message", role: "user", content: "please compact text" }] }),
+    })
+    assert.equal(turnMarked.status, 200)
+    assert.equal(mainRequests.length, 2)
+    assert.equal(flashRequests.length, 1)
+  } finally {
+    await p.proxy.close()
+    await main.close()
+    await flash.close()
+    if (oldKey === undefined) delete process.env[envName]
+    else process.env[envName] = oldKey
+  }
+})
+
+test("compaction body client_metadata markers also route, default ONEAPI_API_KEY env works, and fold is bypassed", async () => {
+  const mainRequests = []
+  const flashRequests = []
+  const makeHandler = (requests) => async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    requests.push({
+      body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+      authHeader: req.headers.authorization || "",
+    })
+    res.writeHead(200, { "content-type": "text/event-stream" })
+    res.end(SSE_BODY)
+  }
+  const main = await startMock(makeHandler(mainRequests))
+  const flash = await startMock(makeHandler(flashRequests))
+  const defaultEnv = "ONEAPI_API_KEY"
+  const oldDefault = process.env[defaultEnv]
+  process.env[defaultEnv] = "oneapi-default-test-key"
+  // Tiny trigger: if fold erroneously ran on compaction it would collapse blocks
+  const logs = []
+  const loggerSpy = { info: (m) => logs.push(String(m)), warn: (m) => logs.push(String(m)) }
+  const p = await startProxy("http://127.0.0.1:" + main.port, {
+    compactionUpstreamUrl: "http://127.0.0.1:" + flash.port,
+    compactionModel: "yinhe-flash",
+    trigger: 6,
+    keepTurns: 3,
+    emergencyKeepTurns: 2,
+    hardCap: 20,
+    logger: loggerSpy,
+  })
+  try {
+    // Form 1: body client_metadata["x-codex-turn-metadata"] with many blocks
+    const manyBlocks = bigInput(25)
+    const r1 = await fetch(p.url + "/api/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer main-key" },
+      body: JSON.stringify({
+        model: "main-model",
+        client_metadata: { "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) },
+        input: manyBlocks,
+      }),
+    })
+    assert.equal(r1.status, 200)
+    assert.equal(flashRequests.length, 1)
+    assert.equal(flashRequests[0].authHeader, "Bearer oneapi-default-test-key")
+    // 25 function_call blocks = 50 items + 1 initial user message = 51 items, none folded
+    assert.equal(flashRequests[0].body.input.length, manyBlocks.length, "compaction input must not be folded")
+    assert.ok(!JSON.stringify(flashRequests[0].body.input).includes(NOTICE), "no fold NOTICE injected")
+    assert.ok(!logs.some((l) => l.includes("proactive fold")), "proactive fold must not run for compaction: " + JSON.stringify(logs))
+
+    // Form 2: flat client_metadata.request_kind
+    const r2 = await fetch(p.url + "/api/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "main-model",
+        client_metadata: { request_kind: "compaction" },
+        input: [{ type: "message", role: "user", content: "sum" }],
+      }),
+    })
+    assert.equal(r2.status, 200)
+    assert.equal(flashRequests.length, 2)
+    assert.equal(mainRequests.length, 0)
+  } finally {
+    await p.proxy.close()
+    await main.close()
+    await flash.close()
+    if (oldDefault === undefined) delete process.env[defaultEnv]
+    else process.env[defaultEnv] = oldDefault
+  }
+})
+
+test("compaction body omitting model and store gets compactionModel and store=false defaults", async () => {
+  let got = null
+  const flash = await startMock(async (req, res) => {
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    got = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+    res.writeHead(200, { "content-type": "text/event-stream" })
+    res.end(SSE_BODY)
+  })
+  const p = await startProxy("http://127.0.0.1:9", {
+    compactionUpstreamUrl: "http://127.0.0.1:" + flash.port + "/v1",
+    compactionApiKey: "default-model-test-key",
+  })
+  try {
+    const res = await fetch(p.url + "/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) },
+      body: JSON.stringify({ input: [{ type: "message", role: "user", content: "summarize" }] }),
+    })
+    assert.equal(res.status, 200)
+    await res.text()
+    assert.ok(got !== null)
+    assert.equal(got.model, "yinhe-flash")
+    assert.equal(got.store, false)
+  } finally {
+    await p.proxy.close()
+    await flash.close()
+  }
+})
+
+test("compaction 400 from Flash is returned directly without emergency fold or fallback to main", async () => {
+  let mainHits = 0
+  let flashHits = 0
+  const main = await startMock(async (req, res) => {
+    mainHits++
+    for await (const c of req) void c
+    res.writeHead(200, { "content-type": "text/event-stream" })
+    res.end(SSE_BODY)
+  })
+  const flash = await startMock(async (req, res) => {
+    flashHits++
+    for await (const c of req) void c
+    res.writeHead(400, { "content-type": "application/json" })
+    res.end(JSON.stringify({ error: { code: "session_turn_limit_exceeded", message: "reached 100 model turns" } }))
+  })
+  const p = await startProxy("http://127.0.0.1:" + main.port, {
+    compactionUpstreamUrl: "http://127.0.0.1:" + flash.port + "/v1",
+    compactionApiKey: "explicit-test-compaction-key",
+  })
+  try {
+    const res = await fetch(p.url + "/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }),
+      },
+      body: JSON.stringify({ model: "main-model", input: bigInput(30) }),
+    })
+    assert.equal(res.status, 400)
+    const j = await res.json()
+    assert.equal(j.error.code, "session_turn_limit_exceeded")
+    assert.equal(flashHits, 1, "compaction is attempted once on Flash, never retried into fold loop")
+    assert.equal(mainHits, 0, "compaction failure must never fall back to main upstream")
+  } finally {
+    await p.proxy.close()
+    await main.close()
+    await flash.close()
+  }
+})
+
+test("proxy fails closed with 503 and zero upstream calls when Flash compaction key is unavailable", async () => {
+  let mainHits = 0
+  let flashHits = 0
+  const main = await startMock(async (req, res) => {
+    mainHits++
+    for await (const c of req) void c
+    res.writeHead(200, { "content-type": "text/event-stream" })
+    res.end(SSE_BODY)
+  })
+  const flash = await startMock(async (req, res) => {
+    flashHits++
+    for await (const c of req) void c
+    res.writeHead(200, { "content-type": "text/event-stream" })
+    res.end(SSE_BODY)
+  })
+  const envName = "TURN_FOLD_TEST_MISSING_FLASH_KEY"
+  const old = process.env[envName]
+  delete process.env[envName]
+  const p = await startProxy("http://127.0.0.1:" + main.port, {
+    compactionUpstreamUrl: "http://127.0.0.1:" + flash.port + "/v1",
+    compactionModel: "yinhe-flash",
+    compactionApiKeyEnv: envName,
+  })
+  try {
+    const response = await fetch(p.url + "/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer main-key",
+        "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }),
+      },
+      body: JSON.stringify({ model: "main-model", input: [{ type: "message", role: "user", content: "history" }] }),
+    })
+    assert.equal(response.status, 503)
+    assert.match((await response.json()).error.message, /compaction credential/i)
+    assert.equal(flashHits, 0)
+    assert.equal(mainHits, 0)
+  } finally {
+    await p.proxy.close()
+    await main.close()
+    await flash.close()
+    if (old !== undefined) process.env[envName] = old
+  }
+})
+
+test("compaction upstream URL validation and self-loop refusal", async () => {
+  let errMsg = ""
+  try {
+    createTurnFoldProxy({
+      listenHost: "127.0.0.1",
+      upstreamUrl: "http://127.0.0.1:9",
+      compactionUpstreamUrl: "http://user:supersecretpw@127.0.0.1:1/v1",
+    })
+  } catch (e) {
+    errMsg = e.message
+  }
+  assert.match(errMsg, /credentials/)
+  assert.ok(!errMsg.includes("supersecretpw"))
+  assert.throws(
+    () => createTurnFoldProxy({ listenHost: "127.0.0.1", upstreamUrl: "http://127.0.0.1:9", compactionUpstreamUrl: "ftp://127.0.0.1/v1" }),
+    /http or https/,
+  )
+  assert.throws(
+    () => createTurnFoldProxy({ listenHost: "127.0.0.1", upstreamUrl: "http://127.0.0.1:9", compactionUpstreamUrl: "http://127.0.0.1:9/v1?x=1" }),
+    /query or hash/,
+  )
+
+  // Reserve a free port and bind proxy + compactionUpstreamUrl to that same port to trigger self-loop guard
+  const tmpSrv = net.createServer()
+  await new Promise((r) => tmpSrv.listen(0, "127.0.0.1", r))
+  const reservedPort = tmpSrv.address().port
+  await new Promise((r) => tmpSrv.close(r))
+
+  const proxy = createTurnFoldProxy({
+    listenHost: "127.0.0.1",
+    port: reservedPort,
+    upstreamUrl: "http://127.0.0.1:9",
+    compactionUpstreamUrl: `http://127.0.0.1:${reservedPort}/v1`,
+    compactionApiKey: "k-test",
+  })
+  await proxy.listen()
+  try {
+    const res = await fetch(`http://127.0.0.1:${reservedPort}/api/v1/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }),
+      },
+      body: JSON.stringify({ model: "m", input: [] }),
+    })
+    assert.equal(res.status, 503)
+    assert.match((await res.json()).error.message, /self-loop/)
+  } finally {
+    await proxy.close()
+  }
+})
+
+test("isCompactionRequest IPv4-mapped hex loopback and compaction self-loop via URL-normalized hostname are refused", async () => {
+  const normalized = new URL("http://[::ffff:127.0.0.1]:1234").hostname
+  assert.equal(isLoopbackHost(normalized), true, `normalized hostname ${normalized} must be loopback`)
+  assert.equal(isLoopbackHost("[::ffff:7f00:1]"), true)
+  assert.equal(isLoopbackHost("::ffff:7f00:0001"), true)
+  assert.equal(isLoopbackHost("::7f00:1"), true)
+  assert.equal(isLoopbackHost("[::ffff:8.8.8.8]"), false, "non-127 IPv4-mapped must be false")
+  assert.equal(isLoopbackHost("::808:808"), false, "non-127 IPv4-compatible must be false")
+  assert.equal(isLoopbackHost("::2"), false)
+
+  const tmpSrv = net.createServer()
+  await new Promise((r) => tmpSrv.listen(0, "127.0.0.1", r))
+  const reservedPort = tmpSrv.address().port
+  await new Promise((r) => tmpSrv.close(r))
+
+  for (const hostPart of ["[::ffff:127.0.0.1]", "[::ffff:7f00:1]"]) {
+    const proxy = createTurnFoldProxy({
+      listenHost: "127.0.0.1",
+      port: reservedPort,
+      upstreamUrl: "http://127.0.0.1:9",
+      compactionUpstreamUrl: `http://${hostPart}:${reservedPort}/v1`,
+      compactionApiKey: "k-test",
+    })
+    await proxy.listen()
+    try {
+      const res = await fetch(`http://127.0.0.1:${reservedPort}/api/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) },
+        body: JSON.stringify({ model: "m", input: [] }),
+      })
+      assert.equal(res.status, 503, `self-loop via ${hostPart} must be refused`)
+      assert.match((await res.json()).error.message, /self-loop/)
+    } finally {
+      await proxy.close()
+    }
+  }
+})
+
+test("compaction header marker with non-JSON, gzip, empty or array body fails closed with 400 and zero upstream calls", async () => {
+  let mainHits = 0
+  let flashHits = 0
+  const main = await startMock(async (req, res) => {
+    mainHits++
+    for await (const c of req) void c
+    res.writeHead(200, { "content-type": "text/event-stream" }); res.end(SSE_BODY)
+  })
+  const flash = await startMock(async (req, res) => {
+    flashHits++
+    for await (const c of req) void c
+    res.writeHead(200, { "content-type": "text/event-stream" }); res.end(SSE_BODY)
+  })
+  const p = await startProxy("http://127.0.0.1:" + main.port, {
+    compactionUpstreamUrl: "http://127.0.0.1:" + flash.port + "/v1",
+    compactionApiKey: "explicit-compaction-key",
+  })
+  try {
+    const cases = [
+      { body: "plain text not json", headers: {} },
+      { body: zlib.gzipSync(Buffer.from('{"model":"m"}')), headers: { "content-encoding": "gzip" } },
+      { body: "", headers: {} },
+      { body: "[1,2,3]", headers: {} },
+      { body: "123", headers: {} },
+    ]
+    for (const c of cases) {
+      const res = await fetch(p.url + "/api/v1/responses", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }),
+          ...c.headers,
+        },
+        body: c.body,
+      })
+      assert.equal(res.status, 400, `non-object body must get 400 (got ${res.status})`)
+      assert.match((await res.json()).error.message, /JSON object/)
+    }
+    assert.equal(flashHits, 0, "no unsanitized body may reach Flash")
+    assert.equal(mainHits, 0, "failed compaction must not fall back to main")
+  } finally {
+    await p.proxy.close()
+    await main.close()
+    await flash.close()
+  }
+})
+
+test("explicit empty compactionApiKey fails closed 503 even when env key is set", async () => {
+  let flashHits = 0
+  const flash = await startMock(async (req, res) => {
+    flashHits++
+    for await (const c of req) void c
+    res.writeHead(200, { "content-type": "text/event-stream" }); res.end(SSE_BODY)
+  })
+  const envName = "TURN_FOLD_TEST_EMPTY_OPT_ENV"
+  const old = process.env[envName]
+  process.env[envName] = "env-key-should-not-be-used"
+  const p = await startProxy("http://127.0.0.1:9", {
+    compactionUpstreamUrl: "http://127.0.0.1:" + flash.port + "/v1",
+    compactionApiKey: "   ",
+    compactionApiKeyEnv: envName,
+  })
+  try {
+    const res = await fetch(p.url + "/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) },
+      body: JSON.stringify({ model: "m", input: [] }),
+    })
+    assert.equal(res.status, 503)
+    assert.match((await res.json()).error.message, /compaction credential/i)
+    assert.equal(flashHits, 0)
+  } finally {
+    await p.proxy.close()
+    await flash.close()
+    if (old === undefined) delete process.env[envName]
+    else process.env[envName] = old
+  }
+})
+
+test("compaction upstream 401/429/502 pass through unchanged; cross-origin 302 Location stripped and never followed", async () => {
+  const statuses = [401, 429, 502]
+  let mainHits = 0
+  let flashHits = 0
+  let decoyHits = 0
+  const decoy = await startMock(async (req, res) => {
+    decoyHits++
+    res.writeHead(200); res.end("should never be hit")
+  })
+  const main = await startMock(async (req, res) => {
+    mainHits++
+    res.writeHead(200, { "content-type": "text/event-stream" }); res.end(SSE_BODY)
+  })
+  const flash = await startMock(async (req, res) => {
+    flashHits++
+    for await (const c of req) void c
+    if (flashHits <= 3) {
+      const st = statuses[flashHits - 1]
+      res.writeHead(st, { "content-type": "application/json" })
+      res.end(JSON.stringify({ error: { message: `flash error ${st}` } }))
+      return
+    }
+    res.writeHead(302, { Location: `http://127.0.0.1:${decoy.port}/steal` })
+    res.end()
+  })
+  const p = await startProxy("http://127.0.0.1:" + main.port, {
+    compactionUpstreamUrl: "http://127.0.0.1:" + flash.port + "/v1/",
+    compactionApiKey: "comp-key",
+  })
+  try {
+    for (const st of statuses) {
+      const res = await fetch(p.url + "/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) },
+        body: JSON.stringify({ model: "m", input: [{ role: "user", type: "message", content: "x" }] }),
+      })
+      assert.equal(res.status, st)
+      const j = await res.json()
+      assert.equal(j.error.message, `flash error ${st}`)
+    }
+    const redir = await fetch(p.url + "/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }) },
+      body: JSON.stringify({ model: "m", input: [] }),
+    })
+    assert.equal(redir.status, 302)
+    assert.equal(redir.headers.get("location"), null, "cross-origin redirect Location must be stripped on compaction route")
+    await redir.text()
+    assert.equal(flashHits, 4, "each compaction call hits Flash exactly once, no retries")
+    assert.equal(mainHits, 0)
+    assert.equal(decoyHits, 0)
+  } finally {
+    await p.proxy.close()
+    await main.close()
+    await flash.close()
+    await decoy.close()
+  }
+})
+
+test("compaction client disconnect cancels in-flight Flash upstream fetch promptly", async () => {
+  let flashSawRequest = false
+  let flashSocketClosed = false
+  let notifyClosed = null
+  const closedPromise = new Promise((r) => { notifyClosed = r })
+  let hangTimer = null
+  const flash = await startMock(async (req, res) => {
+    for await (const c of req) void c
+    flashSawRequest = true
+    res.on("close", () => {
+      flashSocketClosed = true
+      notifyClosed()
+    })
+    hangTimer = setTimeout(() => {
+      if (!res.writableEnded) {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end("{}")
+      }
+    }, 8000)
+  })
+  const p = await startProxy("http://127.0.0.1:9", {
+    compactionUpstreamUrl: "http://127.0.0.1:" + flash.port + "/v1",
+    compactionApiKey: "comp-key",
+  })
+  try {
+    const body = JSON.stringify({ model: "m", input: [{ type: "message", role: "user", content: "hi" }] })
+    const creq = http.request(
+      {
+        host: "127.0.0.1",
+        port: p.port,
+        path: "/api/v1/responses",
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(body),
+          "x-codex-turn-metadata": JSON.stringify({ request_kind: "compaction" }),
+        },
+      },
+      (res) => res.resume(),
+    )
+    creq.on("error", () => {})
+    creq.end(body)
+    // Wait until Flash mock received request and started hanging
+    for (let i = 0; i < 50 && !flashSawRequest; i++) await new Promise((r) => setTimeout(r, 20))
+    assert.equal(flashSawRequest, true)
+    const t0 = Date.now()
+    creq.destroy()
+    await Promise.race([closedPromise, new Promise((r) => setTimeout(r, 3000))])
+    const closedMs = Date.now() - t0
+    assert.equal(flashSocketClosed, true, "Flash upstream socket must close after client disconnect")
+    assert.ok(closedMs < 3000, `Flash upstream socket closed too slowly: ${closedMs}ms`)
+  } finally {
+    if (hangTimer) clearTimeout(hangTimer)
+    await p.proxy.close()
+    await flash.close()
+  }
 })
 
 test("proxy origin-form enforcement: absolute-form, //host, /\\host, ///host and //[ rejected with 400, zero off-origin hits, no crash", async () => {

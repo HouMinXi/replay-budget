@@ -15,11 +15,28 @@ const HELP_TEXT = [
   "  --keep N                      Proactive keep target, default 60 (TURN_FOLD_KEEP)",
   "  --hard-cap N                  Hard cap guard, default 100 (TURN_FOLD_HARD_CAP)",
   "  --emergency-keep N            Emergency 400 refold target, default 15 (TURN_FOLD_EMERGENCY_KEEP)",
+  "  --compaction-upstream URL     Optional base URL for Codex compaction requests (may include /v1 path,",
+  "                                e.g. https://oneapi.yhroot.com/v1). When unset, compaction uses main upstream.",
+  "                                (TURN_FOLD_COMPACTION_UPSTREAM)",
+  "  --compaction-model NAME       Model for compaction requests, default yinhe-flash (TURN_FOLD_COMPACTION_MODEL)",
+  "  --compaction-api-key-env NAME Env var holding compaction API key, default ONEAPI_API_KEY",
+  "                                (TURN_FOLD_COMPACTION_API_KEY_ENV). Missing key fails closed with 503.",
   "  --help, -h                    Print this help and exit",
   "",
 ].join("\n")
 
-const VALUE_FLAGS = new Set(["listen", "port", "upstream", "trigger", "keep", "hard-cap", "emergency-keep"])
+const VALUE_FLAGS = new Set([
+  "listen",
+  "port",
+  "upstream",
+  "trigger",
+  "keep",
+  "hard-cap",
+  "emergency-keep",
+  "compaction-upstream",
+  "compaction-model",
+  "compaction-api-key-env",
+])
 
 export function parseArgs(argv) {
   const out = {}
@@ -94,6 +111,9 @@ export async function main(argv = process.argv.slice(2)) {
       throw new Error(`turn-fold: invalid port ${portRaw}`)
     }
 
+    const compUpstreamRaw = String(args["compaction-upstream"] ?? process.env.TURN_FOLD_COMPACTION_UPSTREAM ?? "").trim()
+    const compModel = args["compaction-model"] || process.env.TURN_FOLD_COMPACTION_MODEL || "yinhe-flash"
+    const compEnv = args["compaction-api-key-env"] || process.env.TURN_FOLD_COMPACTION_API_KEY_ENV || "ONEAPI_API_KEY"
     const proxy = createTurnFoldProxy({
       listenHost: args.listen || process.env.TURN_FOLD_LISTEN || "127.0.0.1",
       port: portNum,
@@ -102,6 +122,9 @@ export async function main(argv = process.argv.slice(2)) {
       keepTurns: positiveIntArg(args.keep, "TURN_FOLD_KEEP", 60, "--keep"),
       hardCap: positiveIntArg(args["hard-cap"], "TURN_FOLD_HARD_CAP", 100, "--hard-cap"),
       emergencyKeepTurns: positiveIntArg(args["emergency-keep"], "TURN_FOLD_EMERGENCY_KEEP", 15, "--emergency-keep"),
+      compactionUpstreamUrl: compUpstreamRaw || undefined,
+      compactionModel: compModel,
+      compactionApiKeyEnv: compEnv,
     })
 
     const addr = await proxy.listen()
@@ -109,6 +132,10 @@ export async function main(argv = process.argv.slice(2)) {
     const bindPort = addr.port
     const upstreamOrigin = new URL(upstream).origin
     process.stdout.write(`turn-fold: listening on http://${bindHost}:${bindPort} -> ${upstreamOrigin}\n`)
+    if (compUpstreamRaw) {
+      const cu = new URL(compUpstreamRaw)
+      process.stdout.write(`turn-fold: compaction route -> ${cu.origin} model=${compModel} key_env=${compEnv}\n`)
+    }
 
     await new Promise((resolve) => {
       let closing = false

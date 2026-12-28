@@ -197,3 +197,14 @@ Runs three legs against a loopback mock enforcing 100 model blocks per request:
 - **Proxied** (proactive): Codex completes 160 tool calls, 0 turn-limit 400s, exit 0.
 - **Drift** (one injected turn-limit 400 at round 50): passive fallback rescues it and Codex finishes
   all 160 tool calls (exit 0).
+
+## Compaction routing to a dedicated model
+
+Codex `/compact` (manual or native auto-compaction) marks its `/responses` request with `request_kind: "compaction"` in the `x-codex-turn-metadata` header and/or `client_metadata`. When `compactionUpstreamUrl` (or `--compaction-upstream` / `TURN_FOLD_COMPACTION_UPSTREAM`) is configured, this proxy routes only those compaction requests to that base URL and rewrites `model` to `compactionModel` (default `yinhe-flash`):
+
+- `--compaction-upstream https://oneapi.yhroot.com/v1` (`TURN_FOLD_COMPACTION_UPSTREAM`): base URL of the compaction backend. It may include a path prefix such as `/v1` or `/api/v1`; the proxy appends `/responses`. Leave unset to keep all requests on the main upstream.
+- `--compaction-model yinhe-flash` (`TURN_FOLD_COMPACTION_MODEL`): model slug sent to the compaction backend.
+- `--compaction-api-key-env ONEAPI_API_KEY` (`TURN_FOLD_COMPACTION_API_KEY_ENV`): environment variable holding the compaction backend API key. The proxy sends it as `Authorization: Bearer <key>` and strips the client's `x-api-key` header, so main-gateway credentials never leak to the compaction backend. If the key is missing/empty, compaction requests fail closed with HTTP 503 and are never sent to either upstream.
+- Request cleanup for cross-model compaction: removes `type: "reasoning"` items from `input` and drops `tools`, `tool_choice`, `parallel_tool_calls`, `reasoning`, `text` and `include` so the compaction model only produces a text handoff summary. `store` is set to `false`. Header `authorization` is replaced with the compaction key, and client `x-api-key`, `api-key` and `cookie` are stripped so main-gateway credentials or session cookies never reach the compaction backend. Codex 0.178 compaction requests are sent to `/responses` (verified via `app-server`); other paths continue to the main upstream.
+- Fail-closed behavior: compaction requests with a missing/empty key return HTTP 503 (no upstream call); a compaction marker with a non-JSON, compressed or non-object body returns HTTP 400 (no upstream call, never forwarding main model settings). Self-loops to the proxy's own port are refused with 503, including IPv4-mapped IPv6 hostnames normalized by WHATWG URL parsing.
+- Compaction requests never run proactive folding and never trigger the passive 400 fold-and-retry against the main upstream. Ordinary model turns (`request_kind` absent or `"turn"`) follow the existing main-upstream and turn-fold behavior unchanged.

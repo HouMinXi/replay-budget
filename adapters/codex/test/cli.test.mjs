@@ -39,6 +39,19 @@ test("parseArgs: supports --k=v and --k v, rejects unknown flags and missing val
     trigger: "85",
   })
   assert.deepEqual(parseArgs(["--help"]), { help: true })
+  assert.deepEqual(
+    parseArgs([
+      "--compaction-upstream", "https://oneapi.yhroot.com/v1",
+      "--compaction-model=yinhe-flash",
+      "--compaction-api-key-env", "ONEAPI_API_KEY",
+    ]),
+    {
+      "compaction-upstream": "https://oneapi.yhroot.com/v1",
+      "compaction-model": "yinhe-flash",
+      "compaction-api-key-env": "ONEAPI_API_KEY",
+    },
+  )
+  assert.throws(() => parseArgs(["--compaction-upstream"]), /requires a value/)
   assert.throws(() => parseArgs(["--port"]), /requires a value/)
   assert.throws(() => parseArgs(["--port", "--upstream", "http://x"]), /requires a value/)
   assert.throws(() => parseArgs(["--bogus", "1"]), /unknown option/)
@@ -69,6 +82,9 @@ test("cli invalid arguments exit 2 with clean stderr (no stack trace)", async ()
     { argv: ["--upstream", "http://127.0.0.1:9", "--port"], match: /requires a value/ },
     { argv: ["--upstream", "http://127.0.0.1:9/api/v1"], match: /origin-only/ },
     { argv: ["--upstream", "http://127.0.0.1:9", "--bogus", "1"], match: /unknown option/ },
+    { argv: ["--upstream", "http://127.0.0.1:9", "--compaction-upstream", "http://user:pw@127.0.0.1:9/v1"], match: /credentials/ },
+    { argv: ["--upstream", "http://127.0.0.1:9", "--compaction-upstream", "ftp://127.0.0.1/v1"], match: /http or https/ },
+    { argv: ["--upstream", "http://127.0.0.1:9", "--compaction-upstream", "not-a-url"], match: /compactionUpstreamUrl/ },
     { argv: ["--upstream", "http://127.0.0.1:9", "extra-positional"], match: /unexpected argument/ },
   ]
   for (const c of cases) {
@@ -195,4 +211,54 @@ test("cli invoked through a symlink still runs main() (realpath entry guard) and
     rmSync(dir, { recursive: true, force: true })
     assert.equal(existsSync(dir), false, "temporary symlink directory must be removed")
   }
+})
+
+async function spawnAndInspectStart(extraEnv, extraArgs = []) {
+  const child = spawn(process.execPath, [CLI_PATH, "--listen", "127.0.0.1", "--port", "0", "--upstream", "http://127.0.0.1:9", ...extraArgs], {
+    env: cleanEnv(extraEnv),
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  let stdout = ""
+  let stderr = ""
+  child.stdout.on("data", (d) => { stdout += d.toString() })
+  child.stderr.on("data", (d) => { stderr += d.toString() })
+  try {
+    const t0 = Date.now()
+    while (Date.now() - t0 < 5000) {
+      if (stdout.includes("listening on")) break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    // Give one more tick for compaction route line written synchronously right after
+    await new Promise((r) => setTimeout(r, 80))
+    const exitedEarly = child.exitCode !== null
+    child.kill("SIGTERM")
+    const code = await new Promise((resolve) => {
+      const timer = setTimeout(() => { try { child.kill("SIGKILL") } catch {} ; resolve(-9) }, 3000)
+      child.on("close", (c) => { clearTimeout(timer); resolve(c) })
+    })
+    return { stdout, stderr, code, exitedEarly }
+  } catch (e) {
+    try { child.kill("SIGKILL") } catch {}
+    throw e
+  }
+}
+
+test("cli compaction env vars map to startup line without printing secret; whitespace URL disables route", async () => {
+  const r = await spawnAndInspectStart({
+    TURN_FOLD_COMPACTION_UPSTREAM: "http://127.0.0.1:9/v1",
+    TURN_FOLD_COMPACTION_MODEL: "custom-flash",
+    TURN_FOLD_COMPACTION_API_KEY_ENV: "MY_CUSTOM_KEY",
+    MY_CUSTOM_KEY: "super-secret-key-value-xyz",
+  })
+  assert.equal(r.exitedEarly, false, `cli exited early: ${r.stderr}`)
+  assert.match(r.stdout, /turn-fold: compaction route -> http:\/\/127\.0\.0\.1:9 model=custom-flash key_env=MY_CUSTOM_KEY/)
+  assert.ok(!r.stdout.includes("super-secret-key-value-xyz"), "stdout must never print compaction key")
+  assert.ok(!r.stderr.includes("super-secret-key-value-xyz"), "stderr must never print compaction key")
+  assert.equal(r.code, 0, `SIGTERM exit code expected 0, got ${r.code} stderr=${r.stderr}`)
+
+  const r2 = await spawnAndInspectStart({ TURN_FOLD_COMPACTION_UPSTREAM: "   " })
+  assert.equal(r2.exitedEarly, false)
+  assert.match(r2.stdout, /listening on/)
+  assert.ok(!r2.stdout.includes("compaction route ->"), "whitespace-only compaction upstream must not enable route")
+  assert.equal(r2.code, 0)
 })
