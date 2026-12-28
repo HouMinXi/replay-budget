@@ -39,6 +39,19 @@ test("parseArgs: supports --k=v and --k v, rejects unknown flags and missing val
     trigger: "85",
   })
   assert.deepEqual(parseArgs(["--help"]), { help: true })
+  assert.deepEqual(
+    parseArgs([
+      "--compaction-upstream", "https://oneapi.yhroot.com/v1",
+      "--compaction-model=yinhe-flash",
+      "--compaction-api-key-env", "ONEAPI_API_KEY",
+    ]),
+    {
+      "compaction-upstream": "https://oneapi.yhroot.com/v1",
+      "compaction-model": "yinhe-flash",
+      "compaction-api-key-env": "ONEAPI_API_KEY",
+    },
+  )
+  assert.throws(() => parseArgs(["--compaction-upstream"]), /requires a value/)
   assert.throws(() => parseArgs(["--port"]), /requires a value/)
   assert.throws(() => parseArgs(["--port", "--upstream", "http://x"]), /requires a value/)
   assert.throws(() => parseArgs(["--bogus", "1"]), /unknown option/)
@@ -69,6 +82,9 @@ test("cli invalid arguments exit 2 with clean stderr (no stack trace)", async ()
     { argv: ["--upstream", "http://127.0.0.1:9", "--port"], match: /requires a value/ },
     { argv: ["--upstream", "http://127.0.0.1:9/api/v1"], match: /origin-only/ },
     { argv: ["--upstream", "http://127.0.0.1:9", "--bogus", "1"], match: /unknown option/ },
+    { argv: ["--upstream", "http://127.0.0.1:9", "--compaction-upstream", "http://user:pw@127.0.0.1:9/v1"], match: /credentials/ },
+    { argv: ["--upstream", "http://127.0.0.1:9", "--compaction-upstream", "ftp://127.0.0.1/v1"], match: /http or https/ },
+    { argv: ["--upstream", "http://127.0.0.1:9", "--compaction-upstream", "not-a-url"], match: /compactionUpstreamUrl/ },
     { argv: ["--upstream", "http://127.0.0.1:9", "extra-positional"], match: /unexpected argument/ },
   ]
   for (const c of cases) {
@@ -194,5 +210,134 @@ test("cli invoked through a symlink still runs main() (realpath entry guard) and
   } finally {
     rmSync(dir, { recursive: true, force: true })
     assert.equal(existsSync(dir), false, "temporary symlink directory must be removed")
+  }
+})
+
+async function spawnAndInspectStart(extraEnv, extraArgs = []) {
+  const child = spawn(process.execPath, [CLI_PATH, "--listen", "127.0.0.1", "--port", "0", "--upstream", "http://127.0.0.1:9", ...extraArgs], {
+    env: cleanEnv(extraEnv),
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  let stdout = ""
+  let stderr = ""
+  child.stdout.on("data", (d) => { stdout += d.toString() })
+  child.stderr.on("data", (d) => { stderr += d.toString() })
+  try {
+    const t0 = Date.now()
+    while (Date.now() - t0 < 5000) {
+      if (stdout.includes("listening on")) break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    // Give one more tick for compaction route line written synchronously right after
+    await new Promise((r) => setTimeout(r, 80))
+    const exitedEarly = child.exitCode !== null
+    child.kill("SIGTERM")
+    const code = await new Promise((resolve) => {
+      const timer = setTimeout(() => { try { child.kill("SIGKILL") } catch {} ; resolve(-9) }, 3000)
+      child.on("close", (c) => { clearTimeout(timer); resolve(c) })
+    })
+    return { stdout, stderr, code, exitedEarly }
+  } catch (e) {
+    try { child.kill("SIGKILL") } catch {}
+    throw e
+  }
+}
+
+test("cli compaction env vars map to startup line without printing secret; whitespace URL disables route", async () => {
+  const r = await spawnAndInspectStart({
+    TURN_FOLD_COMPACTION_UPSTREAM: "http://127.0.0.1:9/v1",
+    TURN_FOLD_COMPACTION_MODEL: "custom-flash",
+    TURN_FOLD_COMPACTION_API_KEY_ENV: "MY_CUSTOM_KEY",
+    MY_CUSTOM_KEY: "super-secret-key-value-xyz",
+  })
+  assert.equal(r.exitedEarly, false, `cli exited early: ${r.stderr}`)
+  assert.match(r.stdout, /turn-fold: compaction route -> http:\/\/127\.0\.0\.1:9 model=custom-flash key_env=MY_CUSTOM_KEY/)
+  assert.ok(!r.stdout.includes("super-secret-key-value-xyz"), "stdout must never print compaction key")
+  assert.ok(!r.stderr.includes("super-secret-key-value-xyz"), "stderr must never print compaction key")
+  assert.equal(r.code, 0, `SIGTERM exit code expected 0, got ${r.code} stderr=${r.stderr}`)
+
+  const r2 = await spawnAndInspectStart({ TURN_FOLD_COMPACTION_UPSTREAM: "   " })
+  assert.equal(r2.exitedEarly, false)
+  assert.match(r2.stdout, /listening on/)
+  assert.ok(!r2.stdout.includes("compaction route ->"), "whitespace-only compaction upstream must not enable route")
+  assert.equal(r2.code, 0)
+})
+
+test("SIGTERM during an active stream lets the in-flight response drain cleanly before exit 0", async () => {
+  let sentPart1 = null
+  const server = http.createServer(async (req, res) => {
+    for await (const c of req) void c
+    res.writeHead(200, { "content-type": "application/octet-stream", connection: "close" })
+    res.write("part-one|")
+    res.flushHeaders?.()
+    sentPart1()
+    setTimeout(() => {
+      res.write("part-two-done")
+      res.end()
+    }, 200)
+  })
+  await new Promise((r) => server.listen(0, "127.0.0.1", r))
+  const upPort = server.address().port
+
+  const child = spawn(process.execPath, [CLI_PATH, "--listen", "127.0.0.1", "--port", "0", "--upstream", `http://127.0.0.1:${upPort}`], {
+    env: cleanEnv(),
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  let stdout = ""
+  let stderr = ""
+  child.stdout.on("data", (d) => { stdout += d.toString() })
+  child.stderr.on("data", (d) => { stderr += d.toString() })
+
+  let exited = null
+  child.on("close", (code, signal) => { exited = { code, signal } })
+
+  try {
+    const t0 = Date.now()
+    while (Date.now() - t0 < 5000 && !stdout.includes("listening on")) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    const m = /listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout)
+    assert.ok(m, `proxy did not start listening: ${stdout} ${stderr}`)
+    const pPort = Number(m[1])
+
+    let resolvePart1
+    const part1Promise = new Promise((r) => { resolvePart1 = r })
+    sentPart1 = resolvePart1
+
+    const result = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: "127.0.0.1", port: pPort, path: "/v1/responses", method: "POST",
+        headers: { "content-type": "text/plain", "content-length": 6 },
+      }, (res) => {
+        const chunks = []
+        let gotFirst = false
+        res.on("data", (c) => {
+          chunks.push(c)
+          if (!gotFirst && Buffer.concat(chunks).toString("utf8").includes("part-one|")) {
+            gotFirst = true
+            child.kill("SIGTERM")
+          }
+        })
+        res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }))
+        res.on("error", reject)
+      })
+      req.on("error", reject)
+      req.write("stream")
+      req.end()
+    })
+    await part1Promise
+    const tEnd = Date.now()
+    while (!exited && Date.now() - tEnd < 5000) await new Promise((r) => setTimeout(r, 20))
+
+    assert.equal(result.status, 200)
+    assert.equal(result.body, "part-one|part-two-done", "in-flight stream must not be cut off by SIGTERM")
+    assert.deepEqual(exited, { code: 0, signal: null }, `expected clean exit 0, got ${JSON.stringify(exited)} stderr=${stderr}`)
+  } finally {
+    if (!exited) {
+      try { child.kill("SIGKILL") } catch {}
+      await new Promise((r) => child.on("close", r))
+    }
+    server.closeAllConnections?.()
+    await new Promise((r) => server.close(r))
   }
 })

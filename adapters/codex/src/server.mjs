@@ -91,6 +91,21 @@ export function isTurnLimitError(status, bodyText) {
   return messageMatchesTurnLimit(unprefixed)
 }
 
+function ipv4TailBytes(tail) {
+  if (typeof tail !== "string" || !tail) return null
+  if (net.isIP(tail) === 4) return tail.split(".").map(Number)
+  const parts = tail.split(":")
+  if (parts.length < 1 || parts.length > 2) return null
+  if (!parts.every((p) => /^[0-9a-f]{1,4}$/.test(p))) return null
+  if (parts.length === 1) {
+    const n = parseInt(parts[0], 16)
+    return [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]
+  }
+  const hi = parseInt(parts[0], 16)
+  const lo = parseInt(parts[1], 16)
+  return [(hi >>> 8) & 255, hi & 255, (lo >>> 8) & 255, lo & 255]
+}
+
 export function isLoopbackHost(host) {
   if (typeof host !== "string") return false
   let h = host.trim().toLowerCase()
@@ -98,13 +113,51 @@ export function isLoopbackHost(host) {
   if (h === "localhost" || h === "localhost.") return true
   if (net.isIP(h) === 6) {
     if (h === "::1") return true
+    // WHATWG URL normalizes IPv4-mapped IPv6 to hex form such as ::ffff:7f00:1
     if (h.startsWith("::ffff:")) {
-      const v4 = h.slice(7)
-      return net.isIP(v4) === 4 && v4.startsWith("127.")
+      const b = ipv4TailBytes(h.slice(7))
+      return b !== null && b[0] === 127
+    }
+    // Also cover IPv4-compatible shorthand such as ::7f00:1 (top 96 bits all zero)
+    if (h.startsWith("::") && !h.slice(2).includes("::")) {
+      const b = ipv4TailBytes(h.slice(2))
+      if (b !== null && b[0] === 127) return true
     }
     return false
   }
   if (net.isIP(h) === 4) return h.startsWith("127.")
+  return false
+}
+
+function metadataRequestKind(value) {
+  if (typeof value !== "string" || !value.trim()) return undefined
+  let obj
+  try {
+    obj = JSON.parse(value)
+  } catch {
+    return undefined
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined
+  return typeof obj.request_kind === "string" ? obj.request_kind : undefined
+}
+
+// True only for explicit Codex compaction markers (request_kind === "compaction").
+// Prose mentioning compaction in user prompts never matches.
+export function isCompactionRequest(inHeaders, body) {
+  if (inHeaders && typeof inHeaders === "object") {
+    for (const [k, v] of Object.entries(inHeaders)) {
+      if (k.toLowerCase() !== "x-codex-turn-metadata") continue
+      const raw = Array.isArray(v) ? v[0] : v
+      if (metadataRequestKind(raw) === "compaction") return true
+    }
+  }
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    const cm = body.client_metadata
+    if (cm && typeof cm === "object" && !Array.isArray(cm)) {
+      if (cm.request_kind === "compaction") return true
+      if (metadataRequestKind(cm["x-codex-turn-metadata"]) === "compaction") return true
+    }
+  }
   return false
 }
 
@@ -230,6 +283,46 @@ export function createTurnFoldProxy(opts) {
     throw new Error("turn-fold: upstreamUrl must be origin-only (no path/query/hash); configure path prefix in client base_url")
   }
 
+  // Optional dedicated upstream for Codex compaction requests (e.g. OneAPI yinhe-flash).
+  // Unlike upstreamUrl, compactionUpstreamUrl may carry a base path prefix such as /v1.
+  let compactionBase = null
+  let compactionBasePath = ""
+  const rawCompUpstream = typeof opts.compactionUpstreamUrl === "string" ? opts.compactionUpstreamUrl.trim() : ""
+  if (rawCompUpstream) {
+    try {
+      compactionBase = new URL(rawCompUpstream)
+    } catch {
+      throw new Error("turn-fold: compactionUpstreamUrl is not a valid URL")
+    }
+    if (compactionBase.protocol !== "http:" && compactionBase.protocol !== "https:") {
+      throw new Error("turn-fold: compactionUpstreamUrl must use http or https")
+    }
+    if (compactionBase.username || compactionBase.password) {
+      throw new Error("turn-fold: compactionUpstreamUrl must not contain credentials")
+    }
+    if (compactionBase.search || compactionBase.hash) {
+      throw new Error("turn-fold: compactionUpstreamUrl must not contain query or hash")
+    }
+    compactionBasePath = compactionBase.pathname.replace(/\/+$/, "")
+  }
+  const compactionModel =
+    typeof opts.compactionModel === "string" && opts.compactionModel.trim()
+      ? opts.compactionModel.trim()
+      : "yinhe-flash"
+  const compactionApiKeyEnv =
+    typeof opts.compactionApiKeyEnv === "string" && opts.compactionApiKeyEnv.trim()
+      ? opts.compactionApiKeyEnv.trim()
+      : "ONEAPI_API_KEY"
+  const compactionApiKeyOption = typeof opts.compactionApiKey === "string" ? opts.compactionApiKey : undefined
+  const compactionTimeoutMs =
+    Number.isFinite(opts.compactionTimeoutMs) && opts.compactionTimeoutMs > 0 ? opts.compactionTimeoutMs : 180_000
+  const maxDrainBytes =
+    Number.isInteger(opts.maxDrainBytes) && opts.maxDrainBytes > 0 ? opts.maxDrainBytes : MAX_BODY_BYTES
+  const shutdownDrainMs =
+    Number.isFinite(opts.shutdownDrainMs) && opts.shutdownDrainMs >= 0 ? opts.shutdownDrainMs : 3_000
+  const setTimeoutImpl = opts.setTimeoutImpl || setTimeout
+  const clearTimeoutImpl = opts.clearTimeoutImpl || clearTimeout
+
   const trigger = Number.isInteger(opts.trigger) ? opts.trigger : 90
   const keepTurns = Number.isInteger(opts.keepTurns) ? opts.keepTurns : 60
   const hardCap = Number.isInteger(opts.hardCap) ? opts.hardCap : 100
@@ -299,29 +392,101 @@ export function createTurnFoldProxy(opts) {
         pathname.endsWith("/responses")
 
       let parsedBody = null
-      let bodyToSend = rawBody
       if (canInspectBody) {
         try {
           parsedBody = JSON.parse(rawBody.toString("utf8"))
         } catch {
           parsedBody = null
         }
-        if (parsedBody && typeof parsedBody === "object" && shouldFoldRequest(pathname, parsedBody)) {
-          const folded = foldResponsesInput(parsedBody.input, { trigger, keepTurns, hardCap })
-          if (folded) {
-            bodyToSend = Buffer.from(JSON.stringify({ ...parsedBody, input: folded.input }), "utf8")
-            logger.info?.(
-              `turn-fold: proactive fold blocks ${folded.beforeBlocks}->${folded.afterBlocks} users ${folded.beforeUsers}->${folded.afterUsers}`,
-            )
-          }
+      }
+
+      const isCompReq =
+        req.method === "POST" &&
+        pathname.endsWith("/responses") &&
+        isCompactionRequest(req.headers, parsedBody)
+      const routeCompaction = compactionBase !== null && isCompReq
+
+      if (routeCompaction) {
+        // Never forward an unparsed body to the compaction upstream with main model settings.
+        if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+          sendJsonAndClose(req, res, 400, {
+            error: { message: "turn-fold: compaction request body must be a JSON object" },
+          })
+          return
+        }
+
+        const keyRaw =
+          compactionApiKeyOption !== undefined ? compactionApiKeyOption : process.env[compactionApiKeyEnv]
+        const key = typeof keyRaw === "string" ? keyRaw.trim() : ""
+        if (!key) {
+          sendJsonAndClose(req, res, 503, {
+            error: {
+              message: `turn-fold: compaction credential unavailable (compactionApiKey empty or env ${compactionApiKeyEnv} unset); request not sent to any upstream`,
+            },
+          })
+          return
+        }
+
+        const compTargetUrl = new URL(compactionBase.origin + compactionBasePath + "/responses" + targetUrl.search)
+        const compPort = Number(compTargetUrl.port || (compTargetUrl.protocol === "https:" ? 443 : 80))
+        if (isLoopbackHost(compTargetUrl.hostname) && compPort === boundPort) {
+          sendJsonAndClose(req, res, 503, { error: { message: "turn-fold: compaction upstream resolves to this proxy port (self-loop refused)" } })
+          return
+        }
+
+        const compObj = { ...parsedBody, model: compactionModel, store: false }
+        if (Array.isArray(compObj.input)) {
+          compObj.input = compObj.input.filter((it) => !(it && typeof it === "object" && it.type === "reasoning"))
+        }
+        delete compObj.tools
+        delete compObj.tool_choice
+        delete compObj.parallel_tool_calls
+        delete compObj.reasoning
+        delete compObj.text
+        delete compObj.include
+        const compBodyToSend = Buffer.from(JSON.stringify(compObj), "utf8")
+
+        // Forward only an explicit allowlist of safe headers; never pass gateway keys, cookies or custom tokens.
+        const compHeaders = {
+          "content-type": "application/json",
+          "content-length": String(compBodyToSend.length),
+          authorization: "Bearer " + key,
+        }
+        for (const safeName of ["user-agent", "accept", "originator", "openai-beta"]) {
+          const val = req.headers[safeName]
+          if (typeof val === "string" && val) compHeaders[safeName] = val
+        }
+
+        const { signal: compSignal } = makeSignalWithTimeout(clientAbort.signal, compactionTimeoutMs, res)
+        const compUpstream = await fetchImpl(compTargetUrl, {
+          method: "POST",
+          headers: compHeaders,
+          body: compBodyToSend,
+          signal: compSignal,
+          redirect: "manual",
+        })
+        logger.info?.(
+          `turn-fold: routed compaction to ${compactionModel} (${compTargetUrl.origin}) status ${compUpstream.status}`,
+        )
+        writeUpstreamResponse(res, compUpstream, compTargetUrl.origin)
+        return
+      }
+
+      let bodyToSend = rawBody
+      if (!isCompReq && canInspectBody && parsedBody && typeof parsedBody === "object" && shouldFoldRequest(pathname, parsedBody)) {
+        const folded = foldResponsesInput(parsedBody.input, { trigger, keepTurns, hardCap })
+        if (folded) {
+          bodyToSend = Buffer.from(JSON.stringify({ ...parsedBody, input: folded.input }), "utf8")
+          logger.info?.(
+            `turn-fold: proactive fold blocks ${folded.beforeBlocks}->${folded.afterBlocks} users ${folded.beforeUsers}->${folded.afterUsers}`,
+          )
         }
       }
 
       const headers = forwardHeaders(req.headers, bodyToSend)
 
       const sendOnce = async (sendHeaders, sendBody) => {
-        const timeoutSignal = AbortSignal.timeout(upstreamTimeoutMs)
-        const signal = AbortSignal.any([clientAbort.signal, timeoutSignal])
+        const { signal } = makeSignalWithTimeout(clientAbort.signal, upstreamTimeoutMs, res)
         return fetchImpl(targetUrl, {
           method: req.method || "POST",
           headers: sendHeaders,
@@ -335,6 +500,7 @@ export function createTurnFoldProxy(opts) {
 
       if (
         upstream.status === 400 &&
+        !isCompReq &&
         canInspectBody &&
         parsedBody &&
         shouldFoldRequest(pathname, parsedBody) &&
@@ -347,7 +513,7 @@ export function createTurnFoldProxy(opts) {
           for await (const chunk of upstream.body) {
             total += chunk.length
             chunks.push(Buffer.from(chunk))
-            if (total > MAX_BODY_BYTES) {
+            if (total > maxDrainBytes) {
               truncated = true
               break
             }
@@ -355,6 +521,10 @@ export function createTurnFoldProxy(opts) {
         }
         if (truncated) {
           await upstream.body?.cancel?.().catch(() => {})
+          sendJsonAndClose(req, res, 502, {
+            error: { message: "turn-fold: upstream 400 body exceeded drain limit" },
+          })
+          return
         }
         const errBuffer = Buffer.concat(chunks)
         let replaced = false
@@ -400,6 +570,13 @@ export function createTurnFoldProxy(opts) {
     }
   })
 
+  const makeSignalWithTimeout = (clientSignal, timeoutMs, res) => {
+    const ctrl = new AbortController()
+    const timer = setTimeoutImpl(() => ctrl.abort(), timeoutMs)
+    res.once("close", () => clearTimeoutImpl(timer))
+    return { signal: AbortSignal.any([clientSignal, ctrl.signal]), timer }
+  }
+
   return {
     server,
     listen() {
@@ -414,10 +591,25 @@ export function createTurnFoldProxy(opts) {
         })
       })
     },
-    close() {
+    close(closeOpts = {}) {
+      const drainMs =
+        Number.isFinite(closeOpts.drainMs) && closeOpts.drainMs >= 0 ? closeOpts.drainMs : shutdownDrainMs
       return new Promise((resolve) => {
-        server.closeAllConnections?.()
-        server.close(() => resolve())
+        let settled = false
+        let timer = null
+        const done = () => {
+          if (settled) return
+          settled = true
+          if (timer) clearTimeoutImpl(timer)
+          resolve()
+        }
+        server.close(done)
+        if (typeof server.closeIdleConnections === "function") server.closeIdleConnections()
+        timer = setTimeoutImpl(() => {
+          server.closeAllConnections?.()
+          done()
+        }, drainMs)
+        if (timer && typeof timer.unref === "function") timer.unref()
       })
     },
   }
