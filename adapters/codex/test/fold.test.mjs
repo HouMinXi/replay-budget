@@ -341,3 +341,17 @@ test("fold: real Codex input shapes (additional_tools + developer messages + fir
   const stillThere = de.input.some((it) => it.type === "additional_tools" && Array.isArray(it.tools) && it.tools[0]?.name === "extra_tool")
   assert.ok(stillThere, "deep additional_tools declaration must survive folding verbatim")
 })
+
+test("shouldFoldRequest: optional noFoldSet exempts listed models and keeps default 2-arg behavior unchanged", () => {
+  const input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }]
+  const body = { model: "yinhe-thinking", input }
+  assert.equal(shouldFoldRequest("/api/v1/responses", body), true, "2-arg call keeps folding eligible bodies")
+  assert.equal(shouldFoldRequest("/api/v1/responses", body, undefined), true)
+  assert.equal(shouldFoldRequest("/api/v1/responses", body, new Set()), true, "empty set folds normally")
+  assert.equal(shouldFoldRequest("/api/v1/responses", body, new Set(["yinhe-thinking"])), false, "listed model is exempt")
+  assert.equal(shouldFoldRequest("/api/v1/responses", body, new Set(["other-model"])), true, "non-listed model still folds")
+  assert.equal(shouldFoldRequest("/api/v1/responses", { input }, new Set(["yinhe-thinking"])), true, "missing body.model is not exempt")
+  assert.equal(shouldFoldRequest("/api/v1/responses", { model: 123, input }, new Set(["123"])), true, "non-string model is not exempt")
+  assert.equal(shouldFoldRequest("/api/v1/responses", body, ["yinhe-thinking"]), false, "plain Array 3rd arg also exempts listed model")
+  assert.equal(shouldFoldRequest("/api/v1/responses", body, null), true, "null 3rd arg behaves like undefined")
+})

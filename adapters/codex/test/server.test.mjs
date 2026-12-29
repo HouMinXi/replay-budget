@@ -1603,3 +1603,127 @@ test("upstream timeout timers are cleared once response closes (normal finish an
     await upstream.close()
   }
 })
+
+test("noFoldModels: exempt model skips proactive fold while other models on the same proxy still fold", async () => {
+  const upstreamBodies = []
+  const mock = await startMock((req, res) => {
+    const chunks = []
+    req.on("data", (c) => chunks.push(c))
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8")
+      try {
+        upstreamBodies.push(JSON.parse(raw))
+      } catch {
+        upstreamBodies.push({ unparsed: raw })
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end(SSE_BODY)
+    })
+  })
+  const logs = []
+  const logger = { info: (s) => logs.push(String(s)), warn: (s) => logs.push(String(s)), error: (s) => logs.push(String(s)) }
+  let proxied
+  try {
+    proxied = await startProxy(`http://127.0.0.1:${mock.port}`, {
+      trigger: 6,
+      keepTurns: 3,
+      hardCap: 20,
+      emergencyKeepTurns: 2,
+      noFoldModels: [" yinhe-thinking ", "yinhe-thinking"],
+      logger,
+    })
+    assert.deepEqual(proxied.proxy.noFoldModels, ["yinhe-thinking"], "trims and dedupes noFoldModels")
+
+    const subInput = bigInput(20)
+    const r1 = await rawHttpRequest(
+      { host: "127.0.0.1", port: proxied.port, path: "/api/v1/responses", method: "POST", headers: { "content-type": "application/json" } },
+      JSON.stringify({ model: "yinhe-thinking", stream: true, input: subInput }),
+    )
+    assert.equal(r1.status, 200)
+    assert.equal(upstreamBodies.length, 1)
+    assert.equal(upstreamBodies[0].model, "yinhe-thinking")
+    assert.equal(upstreamBodies[0].input.length, subInput.length, "exempt model input length must be untouched")
+    assert.equal(logs.filter((l) => l.includes("proactive fold")).length, 0, "no proactive fold log for exempt model")
+
+    const r2 = await rawHttpRequest(
+      { host: "127.0.0.1", port: proxied.port, path: "/api/v1/responses", method: "POST", headers: { "content-type": "application/json" } },
+      JSON.stringify({ model: "xc-home", stream: true, input: bigInput(20) }),
+    )
+    assert.equal(r2.status, 200)
+    assert.equal(upstreamBodies.length, 2)
+    assert.ok(upstreamBodies[1].input.length < subInput.length, "non-exempt main model on same proxy must still fold")
+    assert.equal(logs.filter((l) => l.includes("proactive fold")).length, 1, "proactive fold logged for non-exempt model")
+  } finally {
+    if (proxied) await proxied.proxy.close()
+    await mock.close()
+  }
+})
+
+test("noFoldModels: exempt model skips passive 400 fold refold while other models still retry", async () => {
+  const counts = { sub: 0, main: 0 }
+  const mock = await startMock((req, res) => {
+    const chunks = []
+    req.on("data", (c) => chunks.push(c))
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+      if (parsed.model === "yinhe-thinking") {
+        counts.sub++
+        res.writeHead(400, { "content-type": "application/json" })
+        res.end(JSON.stringify({ error: { code: "session_turn_limit_exceeded", message: "current session reached 100 model turns" } }))
+        return
+      }
+      counts.main++
+      if (counts.main === 1) {
+        res.writeHead(400, { "content-type": "application/json" })
+        res.end(JSON.stringify({ error: { code: "session_turn_limit_exceeded", message: "current session reached 100 model turns" } }))
+        return
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end(SSE_BODY)
+    })
+  })
+  const logs = []
+  const logger = { info: (s) => logs.push(String(s)), warn: (s) => logs.push(String(s)), error: (s) => logs.push(String(s)) }
+  let proxied
+  try {
+    proxied = await startProxy(`http://127.0.0.1:${mock.port}`, {
+      trigger: 6,
+      keepTurns: 3,
+      hardCap: 20,
+      emergencyKeepTurns: 2,
+      noFoldModels: ["yinhe-thinking"],
+      logger,
+    })
+
+    const r1 = await rawHttpRequest(
+      { host: "127.0.0.1", port: proxied.port, path: "/api/v1/responses", method: "POST", headers: { "content-type": "application/json" } },
+      JSON.stringify({ model: "yinhe-thinking", stream: true, input: bigInput(20) }),
+    )
+    assert.equal(r1.status, 400, "exempt model must return original 400 without refold")
+    assert.equal(counts.sub, 1, "exempt model must NOT trigger an emergency refold retry")
+
+    const r2 = await rawHttpRequest(
+      { host: "127.0.0.1", port: proxied.port, path: "/api/v1/responses", method: "POST", headers: { "content-type": "application/json" } },
+      JSON.stringify({ model: "xc-home", stream: true, input: bigInput(20) }),
+    )
+    assert.equal(r2.status, 200, "non-exempt model still gets passive 400 refold recovery")
+    assert.equal(counts.main, 2, "non-exempt model retried once after fold")
+    assert.ok(logs.some((l) => l.includes("emergency 400 fold")), "emergency fold logged only for non-exempt model")
+    assert.equal(logs.filter((l) => l.includes("emergency 400 fold")).length, 1)
+  } finally {
+    if (proxied) await proxied.proxy.close()
+    await mock.close()
+  }
+})
+
+test("noFoldModels: validates option types and treats nullish as absent", async () => {
+  const base = { listenHost: "127.0.0.1", upstreamUrl: "http://127.0.0.1:1" }
+  assert.throws(() => createTurnFoldProxy({ ...base, noFoldModels: "yinhe-thinking" }), /noFoldModels must be an array or Set/)
+  assert.throws(() => createTurnFoldProxy({ ...base, noFoldModels: [123] }), /noFoldModels entries must be strings/)
+  const p = createTurnFoldProxy({ ...base, noFoldModels: new Set([" a ", "a", " "]) })
+  assert.deepEqual(p.noFoldModels, ["a"])
+  await p.close()
+  const pNull = createTurnFoldProxy({ ...base, noFoldModels: null })
+  assert.deepEqual(pNull.noFoldModels, [], "null noFoldModels treated as absent like undefined")
+  await pNull.close()
+})

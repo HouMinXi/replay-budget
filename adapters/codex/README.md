@@ -232,3 +232,32 @@ On `SIGINT`/`SIGTERM` (e.g. `systemctl --user restart`), `cli.mjs` stops accepti
   5. On the **first** `--apply`, saves unmodified copies of the pre-install `chatgpt` and `config.toml` (and original modes and prior symlink target) into a unique `~/.local/share/codex-config-backups/pre-install-<UTC-timestamp>/` directory recorded in `<install_dir>/install-state.json`. Later `--apply` runs never overwrite this original snapshot. `--uninstall --apply` restores those exact original files and prior symlink state, then removes the installed copies and manifest. All writes are atomic and roll back on partial failure.
 
 Tests live in `tests/test_codex_gov.py` and `tests/test_codex_launch.py` (stdlib only, run offline under `pytest` on Python 3.10+). Proxy Node tests are `adapters/codex/test/*.test.mjs` (`npm test` inside `adapters/codex`); upgrade scripts should run `node --test adapters/codex/test/*.test.mjs` rather than asserting a fixed test count. Rollback of a deployed proxy version is `git -C <runtime-dir> checkout --detach <previous-commit>` plus `systemctl --user restart codex-turn-fold.service` while idle; rollback of launcher wiring is `python3 <checkout>/adapters/codex/governance/install_launch.py --uninstall --apply` (run it from a checkout such as the fixed `<runtime-dir>` path; `install_launch.py` reads the manifest from `install_dir` and is not itself copied into `install_dir`).
+
+## Exempting specific models from turn folding (`--no-fold-models`)
+
+By default the proxy applies both proactive turn folding and passive 400 turn-limit refolding to every eligible `/responses` request on the main upstream. Use `--no-fold-models` (or `TURN_FOLD_NO_FOLD_MODELS`, comma-separated, default empty) to list model names that must never be folded:
+
+```
+node src/cli.mjs --listen 127.0.0.1 --port 18795 --upstream https://gateway.example.com --no-fold-models yinhe-thinking
+```
+
+- Exempt requests (`body.model` matching an entry after trimming and deduplication) bypass both proactive folding and 400 emergency refold and are forwarded unchanged to the main upstream (compaction routing is unaffected and still follows its own rules above).
+- Non-listed models on the same proxy instance continue to fold normally.
+- Matching is by exact `body.model` string; requests without a string `model` or with a non-matching model follow normal rules.
+
+### Typical Codex recipe: main session on Xingchi, subagents on `yinhe-thinking` with no subagent folding
+
+Codex subagents inherit the parent thread's `model_provider` (`spawn_agent` has a `model` override but no provider override). To keep main turns on a Xingchi combo through this proxy while routing subagents to company `yinhe-thinking` with zero turn-fold on subagents:
+
+1. Add `yinhe-thinking` to the Codex `model_catalog_json` file with `"visibility": "hide"` so `spawn_agent` catalog lookup accepts it without adding an entry to the main model picker (`context_window` matching the gateway combo's context length, `default_reasoning_level: "high"`, `default_reasoning_summary: "auto"`).
+2. Set in Codex `config.toml`:
+   ```toml
+   [agents]
+   default_subagent_model = "yinhe-thinking"
+   default_subagent_reasoning_effort = "high"
+
+   [features.multi_agent_v2]
+   expose_spawn_agent_model_overrides = false
+   ```
+   Do not set scalar `multi_agent_v2 = true` inside `[features]` at the same time as `[features.multi_agent_v2]` (TOML key conflict).
+3. Run the proxy with `--no-fold-models yinhe-thinking` so subagent requests pass straight through to the gateway's `yinhe-thinking` combo without ever being folded.

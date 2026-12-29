@@ -329,11 +329,18 @@ export function emergencyFoldInput(input, { keepTurns, hardCap }) {
 /**
  * Decide whether a JSON Responses body should be folded or passed through.
  * Never folds compaction calls, previous_response_id chains, non-array input,
- * non-object items, or items with a non-identity content-encoding.
+ * non-object items, items with a non-identity content-encoding, or models in noFoldSet.
  */
-export function shouldFoldRequest(pathname, body) {
+export function shouldFoldRequest(pathname, body, noFoldSet) {
   if (typeof pathname !== "string" || !pathname.endsWith("/responses")) return false
   if (!isObj(body)) return false
+  if (noFoldSet != null && typeof body.model === "string") {
+    const hit =
+      typeof noFoldSet.has === "function"
+        ? noFoldSet.has(body.model)
+        : Array.isArray(noFoldSet) && noFoldSet.includes(body.model)
+    if (hit) return false
+  }
   if (body.previous_response_id !== undefined && body.previous_response_id !== null) return false
   if (!Array.isArray(body.input) || body.input.length === 0) return false
   return true
