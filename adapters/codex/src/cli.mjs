@@ -21,6 +21,8 @@ const HELP_TEXT = [
   "  --compaction-model NAME       Model for compaction requests, default yinhe-flash (TURN_FOLD_COMPACTION_MODEL)",
   "  --compaction-api-key-env NAME Env var holding compaction API key, default ONEAPI_API_KEY",
   "                                (TURN_FOLD_COMPACTION_API_KEY_ENV). Missing key fails closed with 503.",
+  "  --no-fold-models A,B         Comma-separated model names exempt from BOTH proactive fold and 400",
+  "                                fold refold (TURN_FOLD_NO_FOLD_MODELS, comma-separated, default empty).",
   "  --help, -h                    Print this help and exit",
   "",
 ].join("\n")
@@ -36,6 +38,7 @@ const VALUE_FLAGS = new Set([
   "compaction-upstream",
   "compaction-model",
   "compaction-api-key-env",
+  "no-fold-models",
 ])
 
 export function parseArgs(argv) {
@@ -88,6 +91,19 @@ function positiveIntArg(val, envName, fallback, label) {
   return n
 }
 
+export function modelListArg(raw) {
+  if (raw === undefined || raw === null) return []
+  if (typeof raw !== "string") {
+    throw new Error(`turn-fold: --no-fold-models must be a comma-separated string, got ${typeof raw}`)
+  }
+  const seen = new Set()
+  for (const part of raw.split(",")) {
+    const m = part.trim()
+    if (m) seen.add(m)
+  }
+  return Array.from(seen)
+}
+
 export async function main(argv = process.argv.slice(2)) {
   let args
   try {
@@ -114,6 +130,8 @@ export async function main(argv = process.argv.slice(2)) {
     const compUpstreamRaw = String(args["compaction-upstream"] ?? process.env.TURN_FOLD_COMPACTION_UPSTREAM ?? "").trim()
     const compModel = args["compaction-model"] || process.env.TURN_FOLD_COMPACTION_MODEL || "yinhe-flash"
     const compEnv = args["compaction-api-key-env"] || process.env.TURN_FOLD_COMPACTION_API_KEY_ENV || "ONEAPI_API_KEY"
+    const noFoldRaw = args["no-fold-models"] ?? process.env.TURN_FOLD_NO_FOLD_MODELS
+    const noFoldModels = modelListArg(noFoldRaw)
     const proxy = createTurnFoldProxy({
       listenHost: args.listen || process.env.TURN_FOLD_LISTEN || "127.0.0.1",
       port: portNum,
@@ -125,6 +143,7 @@ export async function main(argv = process.argv.slice(2)) {
       compactionUpstreamUrl: compUpstreamRaw || undefined,
       compactionModel: compModel,
       compactionApiKeyEnv: compEnv,
+      noFoldModels,
     })
 
     const addr = await proxy.listen()
@@ -132,6 +151,9 @@ export async function main(argv = process.argv.slice(2)) {
     const bindPort = addr.port
     const upstreamOrigin = new URL(upstream).origin
     process.stdout.write(`turn-fold: listening on http://${bindHost}:${bindPort} -> ${upstreamOrigin}\n`)
+    if (noFoldModels.length > 0) {
+      process.stdout.write(`turn-fold: no-fold models (bypass proactive and 400 fold): ${proxy.noFoldModels.join(",")}\n`)
+    }
     if (compUpstreamRaw) {
       const cu = new URL(compUpstreamRaw)
       process.stdout.write(`turn-fold: compaction route -> ${cu.origin} model=${compModel} key_env=${compEnv}\n`)

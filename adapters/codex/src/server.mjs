@@ -333,6 +333,14 @@ export function createTurnFoldProxy(opts) {
   if (!(emergencyKeepTurns >= 1 && emergencyKeepTurns < trigger)) {
     throw new Error("turn-fold: require 1 <= emergencyKeepTurns < trigger")
   }
+  if (opts.noFoldModels != null && !Array.isArray(opts.noFoldModels) && !(opts.noFoldModels instanceof Set)) {
+    throw new Error("turn-fold: noFoldModels must be an array or Set of model names")
+  }
+  const rawNoFold = opts.noFoldModels != null ? Array.from(opts.noFoldModels) : []
+  for (const m of rawNoFold) {
+    if (typeof m !== "string") throw new Error("turn-fold: noFoldModels entries must be strings")
+  }
+  const noFoldSet = new Set(rawNoFold.map((m) => m.trim()).filter(Boolean))
   const upstreamTimeoutMs = Number.isFinite(opts.upstreamTimeoutMs) ? opts.upstreamTimeoutMs : 1_800_000
   const maxBodyBytes = Number.isInteger(opts.maxBodyBytes) && opts.maxBodyBytes > 0 ? opts.maxBodyBytes : MAX_BODY_BYTES
   const fetchImpl = opts.fetchImpl || globalThis.fetch
@@ -473,7 +481,7 @@ export function createTurnFoldProxy(opts) {
       }
 
       let bodyToSend = rawBody
-      if (!isCompReq && canInspectBody && parsedBody && typeof parsedBody === "object" && shouldFoldRequest(pathname, parsedBody)) {
+      if (!isCompReq && canInspectBody && parsedBody && typeof parsedBody === "object" && shouldFoldRequest(pathname, parsedBody, noFoldSet)) {
         const folded = foldResponsesInput(parsedBody.input, { trigger, keepTurns, hardCap })
         if (folded) {
           bodyToSend = Buffer.from(JSON.stringify({ ...parsedBody, input: folded.input }), "utf8")
@@ -503,7 +511,7 @@ export function createTurnFoldProxy(opts) {
         !isCompReq &&
         canInspectBody &&
         parsedBody &&
-        shouldFoldRequest(pathname, parsedBody) &&
+        shouldFoldRequest(pathname, parsedBody, noFoldSet) &&
         !clientAbort.signal.aborted
       ) {
         const chunks = []
@@ -579,6 +587,7 @@ export function createTurnFoldProxy(opts) {
 
   return {
     server,
+    noFoldModels: Array.from(noFoldSet),
     listen() {
       return new Promise((resolve, reject) => {
         const onError = (err) => reject(err)

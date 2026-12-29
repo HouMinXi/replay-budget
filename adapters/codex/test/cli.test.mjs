@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { fileURLToPath } from "node:url"
 import { mkdtempSync, symlinkSync, rmSync, existsSync } from "node:fs"
 import os from "node:os"
-import { parseArgs } from "../src/cli.mjs"
+import { parseArgs, modelListArg } from "../src/cli.mjs"
 
 const CLI_PATH = fileURLToPath(new URL("../src/cli.mjs", import.meta.url))
 const execFileP = promisify(execFile)
@@ -339,5 +339,208 @@ test("SIGTERM during an active stream lets the in-flight response drain cleanly 
     }
     server.closeAllConnections?.()
     await new Promise((r) => server.close(r))
+  }
+})
+
+test("parseArgs and modelListArg handle no-fold-models", () => {
+  assert.deepEqual(parseArgs(["--no-fold-models", "yinhe-thinking,a"]), { "no-fold-models": "yinhe-thinking,a" })
+  assert.deepEqual(parseArgs(["--no-fold-models", "first", "--no-fold-models", "second"]), { "no-fold-models": "second" }, "duplicate flag is last-wins like other value flags")
+  assert.throws(() => parseArgs(["--no-fold-models="]), /requires a value/)
+  assert.deepEqual(modelListArg(" a, b, a , ,c "), ["a", "b", "c"])
+  assert.deepEqual(modelListArg(""), [])
+  assert.deepEqual(modelListArg(undefined), [])
+  assert.throws(() => modelListArg(42), /comma-separated string/)
+})
+
+test("CLI --no-fold-models flag and TURN_FOLD_NO_FOLD_MODELS env bypass fold at runtime and exit cleanly", async () => {
+  const upstreamInputs = []
+  const mock = http.createServer((req, res) => {
+    const chunks = []
+    req.on("data", (c) => chunks.push(c))
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+      upstreamInputs.push({ model: parsed.model, len: parsed.input.length })
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end('data: {"type":"response.completed"}\n\n')
+    })
+  })
+  await new Promise((r) => mock.listen(0, "127.0.0.1", r))
+  const upPort = mock.address().port
+
+  async function runChild(extraArgs, envExtra, sendBodies) {
+    const child = spawn(process.execPath, [CLI_PATH, "--listen", "127.0.0.1", "--port", "0", "--upstream", `http://127.0.0.1:${upPort}`, "--trigger", "6", "--keep", "3", "--hard-cap", "20", "--emergency-keep", "2", ...extraArgs], {
+      env: cleanEnv(envExtra),
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    let stdout = ""
+    let stderr = ""
+    child.stdout.on("data", (d) => { stdout += d.toString() })
+    child.stderr.on("data", (d) => { stderr += d.toString() })
+    let exited = null
+    child.on("close", (code, signal) => { exited = { code, signal } })
+    try {
+      const t0 = Date.now()
+      while (Date.now() - t0 < 5000 && !stdout.includes("listening on")) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      const m = /listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout)
+      assert.ok(m, `child did not listen: ${stdout} ${stderr}`)
+      assert.ok(stdout.includes("turn-fold: no-fold models (bypass proactive and 400 fold):"), `no-fold log line missing: ${stdout}`)
+      const pPort = Number(m[1])
+      for (const b of sendBodies) {
+        await new Promise((resolve, reject) => {
+          const req = http.request({ host: "127.0.0.1", port: pPort, path: "/v1/responses", method: "POST", headers: { "content-type": "application/json" } }, (res) => {
+            res.resume()
+            res.on("end", resolve)
+          })
+          req.on("error", reject)
+          req.end(JSON.stringify(b))
+        })
+      }
+      child.kill("SIGTERM")
+      const tEnd = Date.now()
+      while (!exited && Date.now() - tEnd < 5000) await new Promise((r) => setTimeout(r, 20))
+      assert.deepEqual(exited, { code: 0, signal: null }, `expected clean exit 0, got ${JSON.stringify(exited)} stderr=${stderr}`)
+      return stdout
+    } finally {
+      if (!exited) {
+        try { child.kill("SIGKILL") } catch {}
+        await new Promise((r) => child.on("close", r))
+      }
+    }
+  }
+
+  function big(model, turns) {
+    const input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "task" }] }]
+    for (let i = 0; i < turns; i++) {
+      input.push({ type: "function_call", call_id: `${model}_${i}`, name: "exec_command", arguments: "{}" })
+      input.push({ type: "function_call_output", call_id: `${model}_${i}`, output: "ok" })
+    }
+    return { model, stream: true, input }
+  }
+
+  try {
+    const origLen = 41
+    await runChild(["--no-fold-models", "yinhe-thinking"], {}, [big("yinhe-thinking", 20), big("xc-home", 20)])
+    assert.equal(upstreamInputs.length, 2)
+    assert.equal(upstreamInputs[0].len, origLen, "CLI flag must keep exempt model input unfolded")
+    assert.ok(upstreamInputs[1].len < origLen, "CLI flag must still fold non-exempt model")
+
+    upstreamInputs.length = 0
+    await runChild([], { TURN_FOLD_NO_FOLD_MODELS: " yinhe-thinking , other " }, [big("yinhe-thinking", 20), big("xc-home", 20)])
+    assert.equal(upstreamInputs[0].len, origLen, "env var must keep exempt model unfolded")
+    assert.ok(upstreamInputs[1].len < origLen, "env var must still fold non-exempt model")
+  } finally {
+    mock.closeAllConnections?.()
+    await new Promise((r) => mock.close(r))
+  }
+})
+
+test("CLI omits no-fold startup line when list is absent, empty, or whitespace-only", async () => {
+  const mock = http.createServer((req, res) => { res.writeHead(200); res.end() })
+  await new Promise((r) => mock.listen(0, "127.0.0.1", r))
+  const upPort = mock.address().port
+  try {
+    for (const variant of [
+      { args: [], env: {} },
+      { args: [], env: { TURN_FOLD_NO_FOLD_MODELS: "   " } },
+      { args: ["--no-fold-models", "  ,  "], env: { TURN_FOLD_NO_FOLD_MODELS: "ignored-by-flag" } },
+    ]) {
+      const child = spawn(process.execPath, [CLI_PATH, "--listen", "127.0.0.1", "--port", "0", "--upstream", `http://127.0.0.1:${upPort}`, ...variant.args], {
+        env: cleanEnv(variant.env),
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      let stdout = ""
+      let stderr = ""
+      child.stdout.on("data", (d) => { stdout += d.toString() })
+      child.stderr.on("data", (d) => { stderr += d.toString() })
+      let exited = null
+      child.on("close", (code, signal) => { exited = { code, signal } })
+      try {
+        const t0 = Date.now()
+        while (Date.now() - t0 < 5000 && !stdout.includes("listening on")) {
+          await new Promise((r) => setTimeout(r, 20))
+        }
+        assert.ok(stdout.includes("listening on"), `child failed to listen: ${stdout} ${stderr}`)
+        assert.equal(stdout.includes("turn-fold: no-fold models"), false, `no-fold startup line must be absent for ${JSON.stringify(variant)}: ${stdout}`)
+        child.kill("SIGTERM")
+        const tEnd = Date.now()
+        while (!exited && Date.now() - tEnd < 5000) await new Promise((r) => setTimeout(r, 20))
+        assert.deepEqual(exited, { code: 0, signal: null }, `expected clean exit 0, got ${JSON.stringify(exited)}`)
+      } finally {
+        if (!exited) {
+          try { child.kill("SIGKILL") } catch {}
+          await new Promise((r) => child.on("close", r))
+        }
+      }
+    }
+  } finally {
+    mock.closeAllConnections?.()
+    await new Promise((r) => mock.close(r))
+  }
+})
+
+test("CLI env TURN_FOLD_NO_FOLD_MODELS bypasses fold at runtime (independent of startup log output)", async () => {
+  const upstreamLens = []
+  const mock = http.createServer((req, res) => {
+    const chunks = []
+    req.on("data", (c) => chunks.push(c))
+    req.on("end", () => {
+      upstreamLens.push(JSON.parse(Buffer.concat(chunks).toString("utf8")).input.length)
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end('data: {"type":"response.completed"}\n\n')
+    })
+  })
+  await new Promise((r) => mock.listen(0, "127.0.0.1", r))
+  const upPort = mock.address().port
+  const child = spawn(process.execPath, [CLI_PATH, "--listen", "127.0.0.1", "--port", "0", "--upstream", `http://127.0.0.1:${upPort}`, "--trigger", "6", "--keep", "3", "--hard-cap", "20", "--emergency-keep", "2"], {
+    env: cleanEnv({ TURN_FOLD_NO_FOLD_MODELS: "yinhe-thinking" }),
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  let stdout = ""
+  let stderr = ""
+  child.stdout.on("data", (d) => { stdout += d.toString() })
+  child.stderr.on("data", (d) => { stderr += d.toString() })
+  let exited = null
+  child.on("close", (code, signal) => { exited = { code, signal } })
+  try {
+    const t0 = Date.now()
+    while (Date.now() - t0 < 5000 && !stdout.includes("listening on")) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    const m = /listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout)
+    assert.ok(m, `child did not listen: ${stdout} ${stderr}`)
+    const pPort = Number(m[1])
+    function big(model) {
+      const input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "task" }] }]
+      for (let i = 0; i < 20; i++) {
+        input.push({ type: "function_call", call_id: `${model}_${i}`, name: "exec_command", arguments: "{}" })
+        input.push({ type: "function_call_output", call_id: `${model}_${i}`, output: "ok" })
+      }
+      return { model, stream: true, input }
+    }
+    for (const b of [big("yinhe-thinking"), big("xc-home")]) {
+      await new Promise((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port: pPort, path: "/v1/responses", method: "POST", headers: { "content-type": "application/json" } }, (res) => {
+          res.resume()
+          res.on("end", resolve)
+        })
+        req.on("error", reject)
+        req.end(JSON.stringify(b))
+      })
+    }
+    assert.equal(upstreamLens[0], 41, "env runtime bypass: exempt model input length must stay 41 unmodified")
+    assert.ok(upstreamLens[1] < 41, "env runtime bypass: non-exempt model must still fold")
+    child.kill("SIGTERM")
+    const tEnd = Date.now()
+    while (!exited && Date.now() - tEnd < 5000) await new Promise((r) => setTimeout(r, 20))
+    assert.deepEqual(exited, { code: 0, signal: null }, `expected clean exit 0, stderr=${stderr}`)
+  } finally {
+    if (!exited) {
+      try { child.kill("SIGKILL") } catch {}
+      await new Promise((r) => child.on("close", r))
+    }
+    mock.closeAllConnections?.()
+    await new Promise((r) => mock.close(r))
   }
 })
