@@ -161,6 +161,11 @@ export function isCompactionRequest(inHeaders, body) {
   return false
 }
 
+export function sanitizeCompactionInput(input) {
+  if (!Array.isArray(input)) return input
+  return input.filter((it) => !(it && typeof it === "object" && (it.type === "reasoning" || it.type === "additional_tools")))
+}
+
 export function forwardHeaders(inHeaders, bodyBuffer) {
   const out = {}
   for (const [k, v] of Object.entries(inHeaders)) {
@@ -443,9 +448,7 @@ export function createTurnFoldProxy(opts) {
         }
 
         const compObj = { ...parsedBody, model: compactionModel, store: false }
-        if (Array.isArray(compObj.input)) {
-          compObj.input = compObj.input.filter((it) => !(it && typeof it === "object" && it.type === "reasoning"))
-        }
+        compObj.input = sanitizeCompactionInput(parsedBody.input)
         delete compObj.tools
         delete compObj.tool_choice
         delete compObj.parallel_tool_calls
