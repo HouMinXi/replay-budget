@@ -573,7 +573,7 @@ test("cli: non-default --body-budget-kb and --body-item-cap-kb forward to live p
   child.on("exit", (code, signal) => { exited = { code, signal } })
   try {
     const t0 = Date.now()
-    while (Date.now() - t0 < 5000 && !stdout.includes("listening on")) await new Promise((r) => setTimeout(r, 20))
+    while (Date.now() - t0 < 5000 && !stdout.includes("body budget shrink enabled above")) await new Promise((r) => setTimeout(r, 20))
     assert.ok(stdout.includes("listening on"), `child should listen: ${stdout} ${stderr}`)
     assert.ok(stdout.includes("body budget shrink enabled above 40 KiB (item cap 2 KiB)"), `banner must reflect custom values: ${stdout}`)
     const pPort = Number(/listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout)[1])
