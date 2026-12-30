@@ -21,8 +21,13 @@ const HELP_TEXT = [
   "  --compaction-model NAME       Model for compaction requests, default yinhe-flash (TURN_FOLD_COMPACTION_MODEL)",
   "  --compaction-api-key-env NAME Env var holding compaction API key, default ONEAPI_API_KEY",
   "                                (TURN_FOLD_COMPACTION_API_KEY_ENV). Missing key fails closed with 503.",
-  "  --no-fold-models A,B         Comma-separated model names exempt from BOTH proactive fold and 400",
-  "                                fold refold (TURN_FOLD_NO_FOLD_MODELS, comma-separated, default empty).",
+  "  --no-fold-models A,B         Comma-separated model names exempt from proactive fold, body-budget",
+  "                                shrink and 400 fold refold (TURN_FOLD_NO_FOLD_MODELS, default empty).",
+  "  --body-budget-kb N           Offline shrink of older large tool outputs when request input exceeds",
+  "                                N KiB (TURN_FOLD_BODY_BUDGET_KB, default 180, 0 disables). Keeps recent",
+  "                                turns and original item structure intact without calling a model.",
+  "  --body-item-cap-kb N         Max KiB per truncated older tool output when body budget triggers",
+  "                                (TURN_FOLD_BODY_ITEM_CAP_KB, default 4).",
   "  --help, -h                    Print this help and exit",
   "",
 ].join("\n")
@@ -39,6 +44,8 @@ const VALUE_FLAGS = new Set([
   "compaction-model",
   "compaction-api-key-env",
   "no-fold-models",
+  "body-budget-kb",
+  "body-item-cap-kb",
 ])
 
 export function parseArgs(argv) {
@@ -132,6 +139,13 @@ export async function main(argv = process.argv.slice(2)) {
     const compEnv = args["compaction-api-key-env"] || process.env.TURN_FOLD_COMPACTION_API_KEY_ENV || "ONEAPI_API_KEY"
     const noFoldRaw = args["no-fold-models"] ?? process.env.TURN_FOLD_NO_FOLD_MODELS
     const noFoldModels = modelListArg(noFoldRaw)
+    const bodyBudgetKbRaw = args["body-budget-kb"] ?? process.env.TURN_FOLD_BODY_BUDGET_KB ?? "180"
+    const bodyBudgetKbStr = String(bodyBudgetKbRaw).trim()
+    if (!/^[0-9]+$/.test(bodyBudgetKbStr) || !Number.isInteger(Number(bodyBudgetKbStr))) {
+      throw new Error(`turn-fold: --body-budget-kb must be a non-negative integer, got ${String(bodyBudgetKbRaw)}`)
+    }
+    const bodyBudgetKb = Number(bodyBudgetKbStr)
+    const bodyItemCapKb = positiveIntArg(args["body-item-cap-kb"], "TURN_FOLD_BODY_ITEM_CAP_KB", 4, "--body-item-cap-kb")
     const proxy = createTurnFoldProxy({
       listenHost: args.listen || process.env.TURN_FOLD_LISTEN || "127.0.0.1",
       port: portNum,
@@ -144,6 +158,8 @@ export async function main(argv = process.argv.slice(2)) {
       compactionModel: compModel,
       compactionApiKeyEnv: compEnv,
       noFoldModels,
+      bodyBudgetBytes: bodyBudgetKb * 1024,
+      bodyBudgetItemCapBytes: bodyItemCapKb * 1024,
     })
 
     const addr = await proxy.listen()
@@ -153,6 +169,9 @@ export async function main(argv = process.argv.slice(2)) {
     process.stdout.write(`turn-fold: listening on http://${bindHost}:${bindPort} -> ${upstreamOrigin}\n`)
     if (noFoldModels.length > 0) {
       process.stdout.write(`turn-fold: no-fold models (bypass proactive and 400 fold): ${proxy.noFoldModels.join(",")}\n`)
+    }
+    if (bodyBudgetKb > 0) {
+      process.stdout.write(`turn-fold: body budget shrink enabled above ${bodyBudgetKb} KiB (item cap ${bodyItemCapKb} KiB)\n`)
     }
     if (compUpstreamRaw) {
       const cu = new URL(compUpstreamRaw)

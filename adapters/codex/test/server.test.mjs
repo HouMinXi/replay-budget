@@ -1727,3 +1727,139 @@ test("noFoldModels: validates option types and treats nullish as absent", async 
   assert.deepEqual(pNull.noFoldModels, [], "null noFoldModels treated as absent like undefined")
   await pNull.close()
 })
+
+
+test("bodyBudget: enabled by default (180 KiB), shrinks old outputs on normal models and bypasses noFoldModels", async () => {
+  const received = []
+  const mock = http.createServer((req, res) => {
+    const chunks = []
+    req.on("data", (c) => chunks.push(c))
+    req.on("end", () => {
+      received.push(Buffer.concat(chunks))
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end(SSE_BODY)
+    })
+  })
+  await new Promise((r) => mock.listen(0, "127.0.0.1", r))
+  const logs = []
+  const logger = { info: (s) => logs.push(String(s)), warn: () => {}, error: () => {} }
+  let proxied
+  try {
+    const { port } = mock.address()
+    proxied = await startProxy(`http://127.0.0.1:${port}`, { noFoldModels: ["yinhe-thinking"], logger })
+
+    const buildBig = (model) => {
+      const input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "task" }] }]
+      for (let i = 1; i <= 25; i++) {
+        input.push({ type: "function_call", call_id: "b" + i, name: "exec_command", arguments: "{}" })
+        input.push({ type: "function_call_output", call_id: "b" + i, output: "code line " + i + "\n" + "x".repeat(12_000) })
+      }
+      return { model, stream: true, input }
+    }
+    const bodyExempt = JSON.stringify(buildBig("yinhe-thinking"))
+    const bodyMain = JSON.stringify(buildBig("xc-home"))
+
+    const r1 = await rawHttpRequest(
+      { host: "127.0.0.1", port: proxied.port, path: "/api/v1/responses", method: "POST", headers: { "content-type": "application/json" } },
+      bodyExempt,
+    )
+    assert.equal(r1.status, 200)
+    assert.equal(Buffer.byteLength(received[0], "utf8"), Buffer.byteLength(bodyExempt, "utf8"), "exempt model body bytes unchanged")
+
+    const r2 = await rawHttpRequest(
+      { host: "127.0.0.1", port: proxied.port, path: "/api/v1/responses", method: "POST", headers: { "content-type": "application/json" } },
+      bodyMain,
+    )
+    assert.equal(r2.status, 200)
+    assert.ok(Buffer.byteLength(received[1], "utf8") < Buffer.byteLength(bodyMain, "utf8") * 0.6, "main model upstream body shrank substantially")
+    const parsedUpstream = JSON.parse(received[1].toString("utf8"))
+    assert.equal(parsedUpstream.input.length, buildBig("xc-home").input.length)
+    assert.equal(parsedUpstream.input.at(-1).output, "code line 25\n" + "x".repeat(12_000), "latest turn untouched")
+    assert.ok(parsedUpstream.input.some((it) => it.type === "function_call_output" && typeof it.output === "string" && it.output.includes("shortened from")))
+    assert.ok(logs.some((l) => l.includes("body-budget shrink")), "body-budget shrink logged")
+  } finally {
+    if (proxied) await proxied.proxy.close()
+    mock.closeAllConnections?.()
+    await new Promise((r) => mock.close(r))
+  }
+})
+
+test("bodyBudget: bodyBudgetBytes 0 disables shrinking and non-negative validation holds", async () => {
+  const received = []
+  const mock = http.createServer((req, res) => {
+    const chunks = []
+    req.on("data", (c) => chunks.push(c))
+    req.on("end", () => {
+      received.push(Buffer.concat(chunks))
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end(SSE_BODY)
+    })
+  })
+  await new Promise((r) => mock.listen(0, "127.0.0.1", r))
+  let proxied
+  try {
+    const { port } = mock.address()
+    proxied = await startProxy(`http://127.0.0.1:${port}`, { bodyBudgetBytes: 0 })
+    const input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "task" }] }]
+    for (let i = 1; i <= 20; i++) {
+      input.push({ type: "function_call", call_id: "z" + i, name: "exec_command", arguments: "{}" })
+      input.push({ type: "function_call_output", call_id: "z" + i, output: "z".repeat(15_000) })
+    }
+    const body = JSON.stringify({ model: "xc-home", stream: true, input })
+    const r = await rawHttpRequest(
+      { host: "127.0.0.1", port: proxied.port, path: "/api/v1/responses", method: "POST", headers: { "content-type": "application/json" } },
+      body,
+    )
+    assert.equal(r.status, 200)
+    assert.equal(Buffer.byteLength(received[0], "utf8"), Buffer.byteLength(body, "utf8"), "with bodyBudgetBytes=0 and 20 model blocks (<90), body is verbatim")
+    assert.throws(() => createTurnFoldProxy({ listenHost: "127.0.0.1", upstreamUrl: `http://127.0.0.1:${port}`, bodyBudgetBytes: -1 }), /bodyBudgetBytes must be a non-negative integer/)
+    assert.throws(() => createTurnFoldProxy({ listenHost: "127.0.0.1", upstreamUrl: `http://127.0.0.1:${port}`, bodyBudgetBytes: "180" }), /bodyBudgetBytes must be a non-negative integer/)
+    assert.throws(() => createTurnFoldProxy({ listenHost: "127.0.0.1", upstreamUrl: `http://127.0.0.1:${port}`, bodyBudgetItemCapBytes: 512 }), /bodyBudgetItemCapBytes must be an integer >= 1024/)
+    assert.throws(() => createTurnFoldProxy({ listenHost: "127.0.0.1", upstreamUrl: `http://127.0.0.1:${port}`, bodyBudgetKeepRecentTurns: -1 }), /bodyBudgetKeepRecentTurns must be a non-negative integer/)
+  } finally {
+    if (proxied) await proxied.proxy.close()
+    mock.closeAllConnections?.()
+    await new Promise((r) => mock.close(r))
+  }
+})
+
+
+test("bodyBudget: passive 400 emergency retry also applies body-budget shrink and never resends unshrunk bulk", async () => {
+  const received = []
+  let calls = 0
+  const mock = http.createServer((req, res) => {
+    const chunks = []
+    req.on("data", (c) => chunks.push(c))
+    req.on("end", () => {
+      calls++
+      received.push(Buffer.concat(chunks))
+      res.writeHead(400, { "content-type": "application/json" })
+      res.end(JSON.stringify({ error: { code: "session_turn_limit_exceeded", message: "current session reached 100 model turns" } }))
+    })
+  })
+  await new Promise((r) => mock.listen(0, "127.0.0.1", r))
+  let proxied
+  try {
+    const { port } = mock.address()
+    proxied = await startProxy(`http://127.0.0.1:${port}`, { bodyBudgetBytes: 60 * 1024 })
+    const input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "task" }] }]
+    for (let i = 1; i <= 25; i++) {
+      input.push({ type: "function_call", call_id: "r" + i, name: "exec_command", arguments: "{}" })
+      input.push({ type: "function_call_output", call_id: "r" + i, output: "output " + i + " " + "Q".repeat(12_000) })
+    }
+    const raw = JSON.stringify({ model: "xc-home", stream: true, input })
+    const rawBytes = Buffer.byteLength(raw, "utf8")
+    const r = await rawHttpRequest(
+      { host: "127.0.0.1", port: proxied.port, path: "/api/v1/responses", method: "POST", headers: { "content-type": "application/json" } },
+      raw,
+    )
+    assert.equal(r.status, 400, "always-400 stops after single retry")
+    assert.equal(calls, 2, "proactive + 1 emergency retry")
+    assert.ok(Buffer.byteLength(received[0], "utf8") < rawBytes * 0.6, "first upstream request was shrunk")
+    assert.ok(Buffer.byteLength(received[1], "utf8") < rawBytes * 0.5, `retry must stay shrunk (got ${Buffer.byteLength(received[1], "utf8")} vs raw ${rawBytes})`)
+  } finally {
+    if (proxied) await proxied.proxy.close()
+    mock.closeAllConnections?.()
+    await new Promise((r) => mock.close(r))
+  }
+})

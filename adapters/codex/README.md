@@ -241,9 +241,19 @@ By default the proxy applies both proactive turn folding and passive 400 turn-li
 node src/cli.mjs --listen 127.0.0.1 --port 18795 --upstream https://gateway.example.com --no-fold-models yinhe-thinking
 ```
 
-- Exempt requests (`body.model` matching an entry after trimming and deduplication) bypass both proactive folding and 400 emergency refold and are forwarded unchanged to the main upstream (compaction routing is unaffected and still follows its own rules above).
+- Exempt requests (`body.model` matching an entry after trimming and deduplication) bypass proactive turn folding, body-budget shrink and passive 400 emergency refold and are forwarded unchanged to the main upstream (compaction routing is unaffected and still follows its own rules above).
 - Non-listed models on the same proxy instance continue to fold normally.
 - Matching is by exact `body.model` string; requests without a string `model` or with a non-matching model follow normal rules.
+
+## Body-budget shrink (`--body-budget-kb`)
+
+Some gateways run full-request credential or policy scanners before dispatching upstream; on multi-hundred-KB tool histories those scanners can take longer than a client's stream idle timeout even though the model itself is healthy. This proxy therefore shrinks older bulky tool outputs offline (no model call) when a non-exempt main-upstream `/responses` request's serialized `input` exceeds a byte budget:
+
+- `--body-budget-kb N` (`TURN_FOLD_BODY_BUDGET_KB`): trigger threshold in KiB, default `180`. Set `0` to disable. When `input` is `<= budget`, the original request bytes are forwarded unchanged.
+- `--body-item-cap-kb N` (`TURN_FOLD_BODY_ITEM_CAP_KB`): eligibility cap in KiB for an individual older tool-output string, default `4` (must be an integer `>= 1` KiB). Only string `function_call_output` / `custom_tool_call_output` items whose output exceeds this cap are eligible.
+- **Protected tail and structure**: the last 8 model blocks, all `message` items, all `function_call` items and every `call_id` are left untouched. Each eligible older output becomes `head + short omission note + tail` strictly below `itemCapBytes` using UTF-8-safe byte slices (so re-running never modifies an already-shrunk item).
+- **Cross-turn prefix stability**: shrink applies one fixed per-item rule (not a running total-budget cutoff). When a later turn is appended and the conversation exceeds the budget again, only the small boundary band between the old and new protected tail can change; everything older before that band stays byte-identical, preserving most of the prompt-cache prefix. Proactive turn folding runs first; body-budget shrink then shrinks any remaining oversized older outputs (and also applies to passive 400 emergency refold retries).
+- **Eligibility**: uses the same `shouldFoldRequest` eligibility gate, so compaction calls, `previous_response_id` chains and `--no-fold-models` models (such as subagent models) bypass it completely.
 
 ### Typical Codex recipe: main session on Xingchi, subagents on `yinhe-thinking` with no subagent folding
 

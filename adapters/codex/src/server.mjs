@@ -5,6 +5,7 @@ import {
   foldResponsesInput,
   emergencyFoldInput,
   shouldFoldRequest,
+  shrinkInputToBodyBudget,
 } from "./fold.mjs"
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024
@@ -346,6 +347,20 @@ export function createTurnFoldProxy(opts) {
     if (typeof m !== "string") throw new Error("turn-fold: noFoldModels entries must be strings")
   }
   const noFoldSet = new Set(rawNoFold.map((m) => m.trim()).filter(Boolean))
+  const bodyBudgetBytes =
+    opts.bodyBudgetBytes !== undefined
+      ? Number.isInteger(opts.bodyBudgetBytes) && opts.bodyBudgetBytes >= 0
+        ? opts.bodyBudgetBytes
+        : (() => { throw new Error("turn-fold: bodyBudgetBytes must be a non-negative integer (0 disables)") })()
+      : 180 * 1024
+  if (opts.bodyBudgetItemCapBytes !== undefined && (!Number.isInteger(opts.bodyBudgetItemCapBytes) || opts.bodyBudgetItemCapBytes < 1024)) {
+    throw new Error("turn-fold: bodyBudgetItemCapBytes must be an integer >= 1024")
+  }
+  if (opts.bodyBudgetKeepRecentTurns !== undefined && (!Number.isInteger(opts.bodyBudgetKeepRecentTurns) || opts.bodyBudgetKeepRecentTurns < 0)) {
+    throw new Error("turn-fold: bodyBudgetKeepRecentTurns must be a non-negative integer")
+  }
+  const bodyBudgetItemCapBytes = opts.bodyBudgetItemCapBytes !== undefined ? opts.bodyBudgetItemCapBytes : 4 * 1024
+  const bodyBudgetKeepRecentTurns = opts.bodyBudgetKeepRecentTurns !== undefined ? opts.bodyBudgetKeepRecentTurns : 8
   const upstreamTimeoutMs = Number.isFinite(opts.upstreamTimeoutMs) ? opts.upstreamTimeoutMs : 1_800_000
   const maxBodyBytes = Number.isInteger(opts.maxBodyBytes) && opts.maxBodyBytes > 0 ? opts.maxBodyBytes : MAX_BODY_BYTES
   const fetchImpl = opts.fetchImpl || globalThis.fetch
@@ -486,11 +501,28 @@ export function createTurnFoldProxy(opts) {
       let bodyToSend = rawBody
       if (!isCompReq && canInspectBody && parsedBody && typeof parsedBody === "object" && shouldFoldRequest(pathname, parsedBody, noFoldSet)) {
         const folded = foldResponsesInput(parsedBody.input, { trigger, keepTurns, hardCap })
+        let baseInput = parsedBody.input
         if (folded) {
-          bodyToSend = Buffer.from(JSON.stringify({ ...parsedBody, input: folded.input }), "utf8")
+          baseInput = folded.input
           logger.info?.(
             `turn-fold: proactive fold blocks ${folded.beforeBlocks}->${folded.afterBlocks} users ${folded.beforeUsers}->${folded.afterUsers}`,
           )
+        }
+        let shrunk = null
+        if (bodyBudgetBytes > 0) {
+          shrunk = shrinkInputToBodyBudget(baseInput, {
+            budgetBytes: bodyBudgetBytes,
+            itemCapBytes: bodyBudgetItemCapBytes,
+            keepRecentTurns: bodyBudgetKeepRecentTurns,
+          })
+        }
+        if (shrunk) {
+          bodyToSend = Buffer.from(JSON.stringify({ ...parsedBody, input: shrunk.input }), "utf8")
+          logger.info?.(
+            `turn-fold: body-budget shrink bytes ${shrunk.beforeBytes}->${shrunk.afterBytes} items=${shrunk.truncatedCount} model=${typeof parsedBody.model === "string" ? parsedBody.model : "?"}`,
+          )
+        } else if (folded) {
+          bodyToSend = Buffer.from(JSON.stringify({ ...parsedBody, input: baseInput }), "utf8")
         }
       }
 
@@ -545,7 +577,16 @@ export function createTurnFoldProxy(opts) {
             hardCap,
           })
           if (emergency && !clientAbort.signal.aborted) {
-            const retryBody = Buffer.from(JSON.stringify({ ...parsedBody, input: emergency.input }), "utf8")
+            let retryInput = emergency.input
+            if (bodyBudgetBytes > 0) {
+              const retryShrunk = shrinkInputToBodyBudget(retryInput, {
+                budgetBytes: bodyBudgetBytes,
+                itemCapBytes: bodyBudgetItemCapBytes,
+                keepRecentTurns: bodyBudgetKeepRecentTurns,
+              })
+              if (retryShrunk) retryInput = retryShrunk.input
+            }
+            const retryBody = Buffer.from(JSON.stringify({ ...parsedBody, input: retryInput }), "utf8")
             const retryHeaders = forwardHeaders(req.headers, retryBody)
             try {
               const retryUpstream = await sendOnce(retryHeaders, retryBody)

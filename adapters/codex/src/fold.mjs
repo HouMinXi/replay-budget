@@ -345,3 +345,104 @@ export function shouldFoldRequest(pathname, body, noFoldSet) {
   if (!Array.isArray(body.input) || body.input.length === 0) return false
   return true
 }
+
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
+
+function takeHeadBytes(s, maxBytes) {
+  const buf = Buffer.from(s, "utf8")
+  if (buf.length <= maxBytes) return s
+  for (let end = maxBytes; end > 0 && end >= maxBytes - 8; end--) {
+    try { return utf8Decoder.decode(buf.subarray(0, end)) } catch {}
+  }
+  return ""
+}
+
+function takeTailBytes(s, maxBytes) {
+  const buf = Buffer.from(s, "utf8")
+  if (buf.length <= maxBytes) return s
+  for (let start = Math.max(0, buf.length - maxBytes); start < buf.length && start <= buf.length - maxBytes + 8; start++) {
+    try { return utf8Decoder.decode(buf.subarray(start)) } catch {}
+  }
+  return ""
+}
+
+/**
+ * Offline body-budget shrink: leaves input untouched until its serialized JSON exceeds
+ * budgetBytes. When over budget, every string tool-result output BEFORE the last keepRecentTurns
+ * model blocks that exceeds itemCapBytes is shortened by one fixed rule to strictly below
+ * itemCapBytes. Because outputs are a pure function of their own bytes and the fixed cap (never of
+ * running totals or current target length), items once shrunk are never modified again and the
+ * older prefix stays byte-identical across later turns (only the small boundary band between the
+ * previous and new protected tail can change). Never changes item count, order, type or call_id,
+ * never mutates the caller's array, and never touches protected recent turns.
+ * Returns null when nothing shrinks.
+ */
+export function shrinkInputToBodyBudget(input, opts = {}) {
+  const budgetBytes = opts.budgetBytes
+  if (!Array.isArray(input) || input.length === 0) return null
+  if (!Number.isInteger(budgetBytes) || budgetBytes <= 0) {
+    throw new Error("shrinkInputToBodyBudget: budgetBytes must be a positive integer")
+  }
+  if (opts.itemCapBytes !== undefined && (!Number.isInteger(opts.itemCapBytes) || opts.itemCapBytes < 1024)) {
+    throw new Error("shrinkInputToBodyBudget: itemCapBytes must be an integer >= 1024")
+  }
+  if (opts.keepRecentTurns !== undefined && (!Number.isInteger(opts.keepRecentTurns) || opts.keepRecentTurns < 0)) {
+    throw new Error("shrinkInputToBodyBudget: keepRecentTurns must be a non-negative integer")
+  }
+  const itemCapBytes = opts.itemCapBytes !== undefined ? opts.itemCapBytes : 4096
+  const keepRecentTurns = opts.keepRecentTurns !== undefined ? opts.keepRecentTurns : 8
+
+  const beforeBytes = Buffer.byteLength(JSON.stringify(input), "utf8")
+  if (beforeBytes <= budgetBytes) return null
+
+  const totalBlocks = countModelBlocks(input)
+  if (totalBlocks <= keepRecentTurns) return null
+
+  const boundaryBlockNumber = totalBlocks - keepRecentTurns + 1
+  let protectFrom = input.length
+  let seenBlocks = 0
+  let inBlock = false
+  for (let i = 0; i < input.length; i++) {
+    const it = input[i]
+    if (isObj(it) && isModelItem(it)) {
+      if (!inBlock) {
+        seenBlocks++
+        if (seenBlocks === boundaryBlockNumber) {
+          protectFrom = i
+          break
+        }
+        inBlock = true
+      }
+    } else {
+      inBlock = false
+    }
+  }
+
+  // Fixed marker budget reserves enough room for the marker text (marker is < 200 ASCII bytes)
+  // so truncated outputs are ALWAYS strictly below itemCapBytes regardless of their byte count.
+  const markerReserve = Math.min(256, Math.floor(itemCapBytes / 3))
+  const headBudget = Math.floor((itemCapBytes - markerReserve) * 0.75)
+  const tailBudget = itemCapBytes - markerReserve - headBudget
+  const replacements = new Map()
+
+  for (let i = 0; i < protectFrom; i++) {
+    const it = input[i]
+    if (!isObj(it) || !isOutputItem(it) || typeof it.output !== "string") continue
+    const outBytes = Buffer.byteLength(it.output, "utf8")
+    if (outBytes <= itemCapBytes) continue
+
+    const nextOutput =
+      takeHeadBytes(it.output, headBudget) +
+      `\n\n[turn-fold: output shortened from ${outBytes} bytes to fit body budget; re-read the file or re-run the command if needed.]\n\n` +
+      takeTailBytes(it.output, tailBudget)
+    const nextBytes = Buffer.byteLength(nextOutput, "utf8")
+    if (nextBytes >= outBytes || nextBytes >= itemCapBytes) continue
+    replacements.set(i, { ...it, output: nextOutput })
+  }
+
+  if (replacements.size === 0) return null
+  const afterInput = input.map((it, i) => (replacements.has(i) ? replacements.get(i) : it))
+  const afterBytes = Buffer.byteLength(JSON.stringify(afterInput), "utf8")
+  if (afterBytes >= beforeBytes) return null
+  return { input: afterInput, beforeBytes, afterBytes, truncatedCount: replacements.size }
+}
