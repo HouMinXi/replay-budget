@@ -544,3 +544,123 @@ test("CLI env TURN_FOLD_NO_FOLD_MODELS bypasses fold at runtime (independent of 
     await new Promise((r) => mock.close(r))
   }
 })
+
+
+test("cli: non-default --body-budget-kb and --body-item-cap-kb forward to live proxy; invalid values rejected", async () => {
+  const { parseArgs, main } = await import("../src/cli.mjs")
+  const parsed = parseArgs(["--body-budget-kb", "60", "--body-item-cap-kb=2"])
+  assert.equal(parsed["body-budget-kb"], "60")
+  assert.equal(parsed["body-item-cap-kb"], "2")
+
+  // Spawn real CLI with non-default budget 40 KiB and item cap 2 KiB, verify banner AND actual upstream shrink
+  const httpMod = await import("node:http")
+  const { spawn: spawnChild } = await import("node:child_process")
+  const received = []
+  const mock = httpMod.createServer((req, res) => {
+    const ch = []
+    req.on("data", (c) => ch.push(c))
+    req.on("end", () => {
+      received.push(Buffer.concat(ch))
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end('data: {"type":"response.completed","response":{"status":"completed"}}\n\n')
+    })
+  })
+  await new Promise((r) => mock.listen(0, "127.0.0.1", r))
+  const child = spawnChild(process.execPath, [new URL("../src/cli.mjs", import.meta.url).pathname, "--listen", "127.0.0.1", "--port", "0", "--upstream", `http://127.0.0.1:${mock.address().port}`, "--body-budget-kb", "40", "--body-item-cap-kb", "2"], { stdio: ["ignore", "pipe", "pipe"] })
+  let stdout = "", stderr = "", exited = null
+  child.stdout.on("data", (d) => { stdout += d.toString() })
+  child.stderr.on("data", (d) => { stderr += d.toString() })
+  child.on("exit", (code, signal) => { exited = { code, signal } })
+  try {
+    const t0 = Date.now()
+    while (Date.now() - t0 < 5000 && !stdout.includes("listening on")) await new Promise((r) => setTimeout(r, 20))
+    assert.ok(stdout.includes("listening on"), `child should listen: ${stdout} ${stderr}`)
+    assert.ok(stdout.includes("body budget shrink enabled above 40 KiB (item cap 2 KiB)"), `banner must reflect custom values: ${stdout}`)
+    const pPort = Number(/listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout)[1])
+    const input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "task" }] }]
+    for (let i = 0; i < 20; i++) {
+      input.push({ type: "function_call", call_id: "f" + i, name: "exec", arguments: "{}" })
+      input.push({ type: "function_call_output", call_id: "f" + i, output: "F".repeat(10_000) })
+    }
+    await new Promise((resolve, reject) => {
+      const req = httpMod.request({ host: "127.0.0.1", port: pPort, path: "/v1/responses", method: "POST", headers: { "content-type": "application/json" } }, (res) => { res.resume(); res.on("end", resolve) })
+      req.on("error", reject)
+      req.end(JSON.stringify({ model: "xc-home", stream: true, input }))
+    })
+    const ups = JSON.parse(received[0].toString("utf8"))
+    const shrunkOuts = ups.input.filter((it) => it.type === "function_call_output" && it.output.includes("shortened from"))
+    assert.ok(shrunkOuts.length >= 8, "old outputs shrink with forwarded budget")
+    for (const o of shrunkOuts) assert.ok(Buffer.byteLength(o.output, "utf8") < 2 * 1024, "each shrunk output is below forwarded 2 KiB item cap, not default 4 KiB")
+    child.kill("SIGTERM")
+    const tEnd = Date.now()
+    while (!exited && Date.now() - tEnd < 5000) await new Promise((r) => setTimeout(r, 20))
+    assert.deepEqual(exited, { code: 0, signal: null })
+  } finally {
+    if (!exited) child.kill("SIGKILL")
+    mock.closeAllConnections?.()
+    await new Promise((r) => mock.close(r))
+  }
+
+  const prev = process.env.TURN_FOLD_BODY_BUDGET_KB
+  try {
+    process.env.TURN_FOLD_BODY_BUDGET_KB = "-5"
+    assert.equal(await main(["--upstream", "http://127.0.0.1:1", "--port", "0"]), 2)
+    process.env.TURN_FOLD_BODY_BUDGET_KB = "abc"
+    assert.equal(await main(["--upstream", "http://127.0.0.1:1", "--port", "0"]), 2)
+  } finally {
+    if (prev === undefined) delete process.env.TURN_FOLD_BODY_BUDGET_KB
+    else process.env.TURN_FOLD_BODY_BUDGET_KB = prev
+  }
+})
+
+
+test("cli: --body-budget-kb 0 starts cleanly, disables shrink and exits 0 on SIGTERM", async () => {
+  const http = await import("node:http")
+  const { spawn } = await import("node:child_process")
+  const received = []
+  const mock = http.createServer((req, res) => {
+    const ch = []
+    req.on("data", (c) => ch.push(c))
+    req.on("end", () => {
+      received.push(Buffer.concat(ch))
+      res.writeHead(200, { "content-type": "text/event-stream" })
+      res.end('data: {"type":"response.completed","response":{"status":"completed"}}\n\n')
+    })
+  })
+  await new Promise((r) => mock.listen(0, "127.0.0.1", r))
+  const upPort = mock.address().port
+  const child = spawn(process.execPath, [new URL("../src/cli.mjs", import.meta.url).pathname, "--listen", "127.0.0.1", "--port", "0", "--upstream", `http://127.0.0.1:${upPort}`, "--body-budget-kb", "0"], { stdio: ["ignore", "pipe", "pipe"] })
+  let stdout = "", stderr = ""
+  let exited = null
+  child.stdout.on("data", (d) => { stdout += d.toString() })
+  child.stderr.on("data", (d) => { stderr += d.toString() })
+  child.on("exit", (code, signal) => { exited = { code, signal } })
+  try {
+    const t0 = Date.now()
+    while (Date.now() - t0 < 5000 && !stdout.includes("listening on")) await new Promise((r) => setTimeout(r, 20))
+    assert.ok(stdout.includes("listening on"), `should listen with budget 0: stdout=${stdout} stderr=${stderr} exited=${JSON.stringify(exited)}`)
+    assert.ok(!stdout.includes("body budget shrink enabled"), "disabled budget must not print enabled banner")
+    const m = /listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(stdout)
+    const pPort = Number(m[1])
+    const input = [{ type: "message", role: "user", content: [{ type: "input_text", text: "task" }] }]
+    for (let i = 0; i < 20; i++) {
+      input.push({ type: "function_call", call_id: "q" + i, name: "exec", arguments: "{}" })
+      input.push({ type: "function_call_output", call_id: "q" + i, output: "Q".repeat(15_000) })
+    }
+    const raw = JSON.stringify({ model: "xc-home", stream: true, input })
+    await new Promise((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port: pPort, path: "/v1/responses", method: "POST", headers: { "content-type": "application/json" } }, (res) => { res.resume(); res.on("end", resolve) })
+      req.on("error", reject)
+      req.end(raw)
+    })
+    assert.equal(Buffer.byteLength(received[0], "utf8"), Buffer.byteLength(raw, "utf8"))
+    child.kill("SIGTERM")
+    const tEnd = Date.now()
+    while (!exited && Date.now() - tEnd < 5000) await new Promise((r) => setTimeout(r, 20))
+    assert.deepEqual(exited, { code: 0, signal: null })
+  } finally {
+    if (!exited) child.kill("SIGKILL")
+    mock.closeAllConnections?.()
+    await new Promise((r) => mock.close(r))
+  }
+})
